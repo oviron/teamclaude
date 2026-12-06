@@ -18,8 +18,8 @@ import { syncAccountsFromDisk } from '../src/sync-accounts.js';
 import { atomicConfigUpdate, withConfigLock } from '../src/config.js';
 import { createDashboardLogin } from '../src/dashboard-login.js';
 import { resetUpstreamProxy, setUpstreamProxy } from '../src/upstream-proxy.js';
-import { persistManagedRefresh } from '../src/managed-oauth.js';
-import { refreshAccessToken } from '../src/oauth.js';
+import { persistManagedRefresh, strictPanelLoginRoute } from '../src/managed-oauth.js';
+import { refreshAccessToken, startOAuthLogin } from '../src/oauth.js';
 import { gate } from '../test-helpers/gate.js';
 
 const pair = { accountUuid: 'provider-account', orgUuid: 'provider-org' };
@@ -337,7 +337,8 @@ for (const stage of ['route before write', 'route after write', 'credentials aft
       (opts, route) => refreshAccessToken(credentials.refreshToken, undefined, route, opts), null,
       async (access, route) => {
         assert.equal(access, 'rotated-access', 'proof uses the access token issued by the refresh');
-        assert.equal(route.proxy.port, 6789);
+        if (route.kind === 'proxy') throw new Error('test: replacement proxy refused the connection');
+        assert.equal(route.kind, 'direct', 'proof uses the route of the original grant');
         return pair;
       });
     const alreadySent = stage.endsWith('after write');
@@ -360,6 +361,83 @@ for (const stage of ['route before write', 'route after write', 'credentials aft
     assert.equal(writes, alreadySent ? 1 : 0);
     assert.equal(saved.refreshToken, replaced ? 'replacement-refresh' : alreadySent ? 'rotated-refresh' : credentials.refreshToken);
     assert.equal(saved.credentialsVersion, alreadySent ? 2 : 1);
+  });
+}
+
+test('legacy managed refresh proves an incomplete rotation through the original route when the replacement proxy is down', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-refresh-legacy-route-'));
+  const path = join(dir, 'config.json');
+  const previous = process.env.TEAMCLAUDE_CONFIG;
+  process.env.TEAMCLAUDE_CONFIG = path;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.TEAMCLAUDE_CONFIG;
+    else process.env.TEAMCLAUDE_CONFIG = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const config = pending();
+  config.proxy = { port: proxy.port };
+  config.upstreamProxy = false;
+  const [row] = config.accounts;
+  const newRoute = 'http://localhost:6789';
+  commitManagedCredentials(config, snapshotManagedTarget(config, row), pair, credentials);
+  await writeFile(path, JSON.stringify(config));
+  const direct = [];
+  const dial = t.mock.method(https, 'request', () => { throw new Error('test: replacement proxy refused the connection'); });
+  t.mock.method(globalThis, 'fetch', async (url, opts) => {
+    direct.push(new URL(url).pathname);
+    if (opts.method === 'POST') {
+      assert.equal(JSON.parse(opts.body).refresh_token, credentials.refreshToken);
+      await atomicConfigUpdate(disk => { disk.accounts[0].routing = newRoute; });
+      return globalThis.Response.json({ access_token: 'rotated-access', refresh_token: 'rotated-refresh', expires_in: 3600 });
+    }
+    assert.equal(opts.headers.Authorization, 'Bearer rotated-access');
+    return globalThis.Response.json({ account: { uuid: pair.accountUuid }, organization: { uuid: pair.orgUuid } });
+  });
+  const target = snapshotManagedTarget(config, row);
+  await persistManagedRefresh(target, credentials.refreshToken,
+    (opts, route) => refreshAccessToken(credentials.refreshToken, undefined, route, opts), null);
+  assert.deepEqual(direct, ['/v1/oauth/token', '/api/oauth/profile']);
+  assert.equal(dial.mock.callCount(), 0);
+  const [saved] = JSON.parse(await readFile(path, 'utf8')).accounts;
+  assert.equal(saved.routing, newRoute);
+  assert.equal(saved.refreshToken, 'rotated-refresh');
+  assert.equal(saved.credentialsVersion, 2);
+  assert.deepEqual(saved.providerBinding, pair);
+});
+
+for (const change of ['route', 'route revision', 'account ID']) {
+  test(`strict dashboard refuses renewal before OAuth write after a change to the ${change}`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'tc-panel-route-'));
+    const path = join(dir, 'config.json');
+    const previous = process.env.TEAMCLAUDE_CONFIG;
+    process.env.TEAMCLAUDE_CONFIG = path;
+    t.after(async () => {
+      if (previous === undefined) delete process.env.TEAMCLAUDE_CONFIG;
+      else process.env.TEAMCLAUDE_CONFIG = previous;
+      await rm(dir, { recursive: true, force: true });
+    });
+    const config = { proxy, upstreamProxy: false, accounts: [{ id: 'existing', name: 'ordinary', type: 'oauth', ...credentials }] };
+    const am = new AccountManager(config.accounts, 0.98, { egressPolicy: proxy.egressPolicy });
+    await writeFile(path, JSON.stringify(config));
+    const dial = t.mock.method(https, 'request', () => { throw new Error('unexpected OAuth request'); });
+    const panel = createDashboardLogin({
+      startLogin: startOAuthLogin,
+      chooseRoute: () => strictPanelLoginRoute(config, am.accounts[0], null),
+      upsert: () => assert.fail('stale OAuth flow was saved'),
+      reload: () => assert.fail('stale OAuth flow triggered reload'),
+    });
+    const started = await panel.start({ account: 'ordinary' });
+    assert.equal(started.ok, true, started.error);
+    await atomicConfigUpdate(disk => {
+      const [row] = disk.accounts;
+      if (change === 'route') row.routing = 'http://localhost:6789';
+      else if (change === 'route revision') row.routeVersion = 1;
+      else row.id = 'replacement';
+    });
+    const result = await panel.finish(started.id, 'mock-code');
+    assert.equal(result.ok, false);
+    assert.match(result.error, /Login target or route changed/);
+    assert.equal(dial.mock.callCount(), 0);
   });
 }
 

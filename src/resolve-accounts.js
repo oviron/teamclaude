@@ -74,21 +74,25 @@ export function importsUnmanagedClaudeGrant(row) {
 /**
  * Check effective file-backed grants before saving or rotating a grant.
  * @param {Record<string, any>} config
- * @param {{id: string, accessToken?: string, refreshToken?: string}|null} [claim]
+ * @param {{id?: string, accessToken?: string, refreshToken?: string}|null} [claim]
+ * @returns {Promise<boolean>} whether the claimed credential already belongs to the selected row
  */
 export async function validateResolvedManagedGrants(config, claim = null) {
   /** @type {Record<string, any>[]} */
   const rows = config.accounts || [];
-  if (!rows.some(isManagedAccount)) return;
+  if (!rows.some(isManagedAccount) && !(claim && config.proxy?.egressPolicy === 'inference-only')) return false;
   const resolved = await Promise.all(rows.map(async row => {
     if (!importsUnmanagedClaudeGrant(row)) return row;
     const credentials = await importCredentials(row.importFrom).catch(() => null);
     return credentials?.accessToken ? { ...row, ...credentials } : row;
   }));
   validateManagedGrants(resolved);
-  if (claim && resolved.some(row => row && row.id !== claim.id &&
-      ((claim.accessToken && row.accessToken === claim.accessToken) ||
-       (claim.refreshToken && row.refreshToken === claim.refreshToken)))) {
+  if (!claim) return false;
+  const owners = resolved.filter(row => row &&
+    ((claim.accessToken && row.accessToken === claim.accessToken) ||
+     (claim.refreshToken && row.refreshToken === claim.refreshToken)));
+  if (owners.some(row => !claim.id || row.id !== claim.id)) {
     throw new Error('This OAuth credential is already assigned');
   }
+  return owners.length > 0;
 }

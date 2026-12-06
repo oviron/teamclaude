@@ -99,6 +99,40 @@ test('managed import rejects a refresh token for a different account even when t
   assert.deepEqual(await read(), before);
 });
 
+test('ordinary import refuses a grant already owned by a managed or file-backed row before renewing it', async t => {
+  const { path, read, run, source } = await cliFixture(t);
+  const config = await read();
+  const [managed] = config.accounts;
+  delete managed.importFrom;
+  Object.assign(managed, { providerBinding: binding, accessToken: 'managed-access', refreshToken: 'managed-refresh' });
+  config.accounts.push({ id: 'file', name: 'file', type: 'oauth', importFrom: source });
+  await writeFile(path, JSON.stringify(config));
+  for (const [accessToken, refreshToken] of [
+    ['new-access', 'managed-refresh'], ['managed-access', 'new-refresh'],
+    ['new-access', 'import-refresh'], ['import-access', 'new-refresh'],
+  ]) {
+    const result = await run(['import', '--json', JSON.stringify({ accessToken, refreshToken, expiresAt: 1 })]);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, /OAuth credential is already assigned/);
+    assert.doesNotMatch(result.stderr, /answered refresh_token|answered authorization_code/);
+    assert.deepEqual(await read(), config);
+  }
+});
+
+test('ordinary import can reuse the grant of its explicitly named ordinary row', async t => {
+  const { path, read, run, source } = await cliFixture(t);
+  const config = await read();
+  config.accounts.push({ id: 'file', name: 'file', type: 'oauth', importFrom: source, ...binding });
+  await writeFile(path, JSON.stringify(config));
+  const result = await run(['import', '--name', 'file', '--from', source]);
+  assert.equal(result.status, 0, result.stderr);
+  const saved = await read();
+  assert.equal(saved.accounts.length, 2);
+  assert.deepEqual(saved.accounts[0], config.accounts[0]);
+  assert.equal(saved.accounts[1].id, 'file');
+  assert.equal(saved.accounts[1].accessToken, 'import-access');
+});
+
 test('managed long-lived login saves the binding returned by the OAuth exchange', async t => {
   const { entry, read, run } = await cliFixture(t);
   const result = await run(['login', '--long-lived', '--name', entry.name], { code: 'mock-code', expiresIn: 31_536_000 });

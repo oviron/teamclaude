@@ -1,12 +1,12 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
-import { mkdtemp, readFile, rm, stat, symlink, unlink } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, stat, symlink, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { promisify } from 'node:util';
 import test from 'node:test';
-import { compileRampIn, createRampIn } from '../src/account-ramp-in.js';
+import { compileRampIn, createRampIn, rampInJournalPaths } from '../src/account-ramp-in.js';
 import { managedScope } from '../src/managed-account-config.js';
 
 const binding = { accountUuid: 'account-a', orgUuid: 'org-a' };
@@ -565,6 +565,68 @@ test('a second process cannot restore or overwrite an owned ramp journal through
   assert.equal(await readFile(diskPath, 'utf8'), before);
   await ramp.close();
   assert.equal((await restore()).stdout.trim(), '1', 'the next owner recovers the open reservation');
+});
+
+test('a renamed config alias refuses initialization until the old journal and marker are migrated', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-ramp-migrate-'));
+  const config = join(dir, 'config.json');
+  const alias = join(dir, 'old-name.json');
+  await writeFile(config, JSON.stringify({
+    proxy: { port: 3456, egressPolicy: 'inference-only' }, upstreamProxy: false,
+    accounts: [{ id: 'key', name: 'key', type: 'apikey', apiKey: 'mock' }],
+  }));
+  await symlink(config, alias);
+  const { legacy, current } = await rampInJournalPaths(alias);
+  const { ramp, boot, row, reading, attempt } = harness(t, { journalPath: legacy, disk: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const run = promisify(execFile);
+  const cli = new URL('../src/index.js', import.meta.url).pathname;
+  const runWith = (configPath, ...args) => run(process.execPath, [cli, ...args], {
+    env: { ...process.env, TEAMCLAUDE_CONFIG: configPath, TEAMCLAUDE_CONFIG_LOCK_WAIT_MS: '1' }, signal: t.signal,
+  });
+  const command = (...args) => runWith(alias, ...args);
+  await boot();
+  await ramp.observe(reading());
+  assert.equal((await ramp.tryReserve(attempt())).ok, true);
+  await assert.rejects(command('ramp-in-migrate'), /still held by another process/);
+  await ramp.close();
+  const marker = await readFile(legacy + '.initialized', 'utf8');
+  const journal = await readFile(legacy, 'utf8');
+  // Either surviving source file is evidence of previous initialization.
+  await unlink(legacy);
+  await assert.rejects(command('server', '--headless', '--initialize-ramp-in'), /rampIn journal or marker exists at the old config path/);
+  await assert.rejects(command('ramp-in-migrate'), /requires a complete journal/);
+  await writeFile(legacy, journal, { mode: 0o600 });
+  await assert.rejects(command('server', '--headless', '--initialize-ramp-in'), /rampIn journal or marker exists at the old config path/);
+  await assert.rejects(runWith(config, 'server', '--headless', '--initialize-ramp-in'), /rampIn journal or marker exists at the old config path/);
+  await assert.rejects(readFile(current), { code: 'ENOENT' });
+  await assert.rejects(readFile(current + '.initialized'), { code: 'ENOENT' });
+  await writeFile(current, 'another journal', { mode: 0o600 });
+  await assert.rejects(command('ramp-in-migrate'), /journals differ/);
+  assert.equal(await readFile(current, 'utf8'), 'another journal');
+  assert.equal(await readFile(legacy, 'utf8'), journal);
+  await unlink(current);
+  await writeFile(current + '.initialized', marker, { mode: 0o600 });
+  await assert.rejects(command('ramp-in-migrate'), /initialized destination rampIn journal is missing/);
+  await assert.rejects(readFile(current), { code: 'ENOENT' });
+  await unlink(current + '.initialized');
+  await command('ramp-in-migrate');
+  assert.equal(await readFile(current, 'utf8'), journal);
+  assert.equal(await readFile(current + '.initialized', 'utf8'), marker);
+  await assert.rejects(readFile(legacy), { code: 'ENOENT' });
+  await assert.rejects(readFile(legacy + '.initialized'), { code: 'ENOENT' });
+  // A retry can finish cleanup after a crash between the two unlinks.
+  await writeFile(legacy + '.initialized', marker, { mode: 0o600 });
+  await runWith(config, 'ramp-in-migrate', '--from-config', alias);
+  await assert.rejects(readFile(legacy + '.initialized'), { code: 'ENOENT' });
+  const restored = createRampIn({ journalPath: current, clock: () => start });
+  try {
+    await restored.restore([row]);
+    const status = restored.status(scope);
+    assert.equal(status.openSlots, 1);
+    assert.equal(status.uncertainSlots, 1);
+    assert.equal(status.pendingQuota, 1);
+  } finally { await restored.close(); }
 });
 
 test('checksum and duplicate journal scopes fail closed', async t => {

@@ -563,6 +563,15 @@ effective levels, cooldowns and attempt reservations across restarts. A failure 
 is committed leaves no send grant. A committed reservation whose outcome
 was lost is restored conservatively as possibly sent until accounted for.
 
+If an upgrade leaves the journal beside a differently named config symlink,
+stop the daemon and run `teamclaude ramp-in-migrate` using that same config
+symlink. When using the canonical config path, pass
+`--from-config <old-config-path>` to name the old location. The command locks
+both journal paths and copies the verified pair durably before removing the
+old files. Rerun it after an interrupted copy. Startup through the old symlink
+or through the canonical config with the old symlink beside it refuses
+initialization while either old file is present.
+
 If the journal is missing, invalid or changed unexpectedly, staged scopes
 remain blocked. Stop the daemon and restore a matching, verified journal
 and marker with all potentially sent attempts accounted for. A stale

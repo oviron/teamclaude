@@ -1,14 +1,14 @@
 #!/usr/bin/env node
-import { createRampIn } from './account-ramp-in.js';
+import { assertRampInJournalLocation, createRampIn, migrateRampInJournal, rampInJournalPaths } from './account-ramp-in.js';
 import { connectRampIn, validateRampInRows } from './ramp-in-integration.js';
 import { createEgressGuard } from './egress-guard.js';
 import { compileIdentityPolicy } from './account-profile.js';
-import { serverOperationFetch, strictCliRead, strictOrigin, guardAccountRoute, checkAccountRouteWrite } from './account-egress.js';
+import { serverOperationFetch, strictCliRead, strictOrigin, guardAccountRoute } from './account-egress.js';
 import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream, existsSync } from 'node:fs';
 import net from 'node:net';
-import { loadOrCreateConfig, loadConfig, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, getStatePath, loadState, createStatePersister, canonicalConfigPath } from './config.js';
+import { loadOrCreateConfig, loadConfig, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
@@ -36,7 +36,7 @@ import {
 import { requireAccountRoute } from './account-egress.js';
 import { isManagedAccount, isPendingLogin, decodeManagedAccount, mirrorManagedCredentials, validateManagedConfig,
   snapshotManagedTarget, requireManagedTarget, confirmManagedBinding, commitManagedCredentials } from './managed-account-config.js';
-import { managedLoginRoute, persistManagedRefresh, readOAuthConfig, requireEgressPolicy, verifyManagedImport, withManagedRefreshLock } from './managed-oauth.js';
+import { managedLoginRoute, persistManagedRefresh, readOAuthConfig, requireEgressPolicy, strictPanelLoginRoute, verifyManagedImport, withManagedRefreshLock } from './managed-oauth.js';
 import { resolveAccounts, validateResolvedManagedGrants } from './resolve-accounts.js';
 import { loginCodex, startCodexLogin } from './codex-auth.js';
 import { isRemoteSession, openBrowser, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
@@ -244,6 +244,9 @@ const command = args[0];
 switch (command) {
   case 'server':
     await serverCommand();
+    break;
+  case 'ramp-in-migrate':
+    await migrateRampInCommand();
     break;
   case 'run':
     await runCommand();
@@ -495,16 +498,14 @@ async function serverCommand() {
   const daemonPolicy = { policy: config.proxy?.egressPolicy, guard: egressGuard };
   const chooseDaemonTarget = (/** @type {string|null} */ name, /** @type {string|null} */ id = null) =>
     chooseManagedTarget(name, id, null, daemonPolicy);
-  const daemonLoginRoute = (/** @type {Record<string, any>|null} */ account) => {
-    const check = () => requireEgressPolicy(readOAuthConfig(), daemonPolicy.policy);
-    check();
-    return checkAccountRouteWrite(strictOperationRoute(config, account?.routing), check);
-  };
+  const daemonLoginRoute = (/** @type {Record<string, any>|null} */ account) => strictPanelLoginRoute(config, account, egressGuard);
   const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: config.distributeSessions, expiryRouting: config.expiryRouting, sessionAdvice: config.sessionAdvice, preferSoonestWeeklyReset: config.preferSoonestWeeklyReset, switchOnSessionReset: config.switchOnSessionReset, advisorEligibility: config.advisorEligibility, adaptive, listener: localListener(config), egressPolicy: daemonPolicy.policy, egressGuard,
     persistManagedRefresh: (target, sent, refresh) => persistManagedRefresh(target, sent, refresh, egressGuard),
   });
   const rampInError = (/** @type {unknown} */ error) => console.error(`[TeamClaude] rampIn: ${error instanceof Error ? error.message : String(error)}`);
-  const journalPath = strict ? getStatePath(await canonicalConfigPath(getConfigPath())) + '.ramp-in.json' : null;
+  const journalPaths = strict ? await rampInJournalPaths(getConfigPath()) : null;
+  if (journalPaths) await assertRampInJournalLocation(journalPaths);
+  const journalPath = journalPaths?.current;
   const rampIn = journalPath ? connectRampIn({
     controller: createRampIn({ journalPath }),
     accounts: () => accountManager.accounts,
@@ -1435,6 +1436,18 @@ async function serverCommand() {
   process.on('SIGHUP', shutdown);
 }
 
+async function migrateRampInCommand() {
+  const from = argValue('--from-config');
+  if (args.length !== (from ? 3 : 1) || from?.startsWith('--')) {
+    throw new Error('Usage: teamclaude ramp-in-migrate [--from-config <old-config-path>]');
+  }
+  const path = getConfigPath();
+  const config = await loadConfig({ applyProxy: false });
+  if (config?.proxy?.egressPolicy !== 'inference-only') throw new Error('rampIn migration requires an inference-only config');
+  await migrateRampInJournal(await rampInJournalPaths(path, from || path));
+  console.log('Migrated the rampIn journal and initialization marker');
+}
+
 // ── import ──────────────────────────────────────────────────
 
 /** @typedef {{policy: 'inference-only'|undefined, guard: import('./egress-guard.js').EgressGuard|null}} DaemonOAuthPolicy */
@@ -1514,7 +1527,9 @@ async function importCommand() {
   const target = await chooseManagedTarget(name, null, argValue('--org'));
   if (target && routingFlag(config).given) throw new Error('Set the managed route before importing credentials');
   const { routing, store } = target ? { routing: null, store: false } : loginRouting(config);
-  if (!target && !config.proxy?.egressPolicy) await requireWorkingRouting(routing, upstreamFor({ type: 'oauth' }, config.upstream));
+  const strict = config.proxy?.egressPolicy === 'inference-only';
+  const checkGrant = strict || config.accounts.some(isManagedAccount);
+  if (!target && !checkGrant) await requireWorkingRouting(routing, upstreamFor({ type: 'oauth' }, config.upstream));
 
   let creds;
   if (jsonStr) {
@@ -1548,9 +1563,34 @@ async function importCommand() {
     }
   }
 
-  if (target) await saveManagedSignIn(target, creds, { imported: true });
-  else await upsertOAuthAccount(name, creds, 'import', routing, store, {
-    oauthRouting: config.proxy?.egressPolicy ? strictOperationRoute(config, routing) : routing,
+  if (target) {
+    await saveManagedSignIn(target, creds, { imported: true });
+    return;
+  }
+  if (!checkGrant) {
+    await upsertOAuthAccount(name, creds, 'import', routing, store);
+    return;
+  }
+  await withManagedRefreshLock(async () => {
+    const verifyClaim = async () => {
+      const disk = await loadConfig({ applyProxy: false });
+      if (!disk) throw new Error('The OAuth config changed; start the import again');
+      requireEgressPolicy(disk, config.proxy?.egressPolicy);
+      const matches = name ? matchAccounts(disk.accounts, name, argValue('--org')) : [];
+      const row = matches.length === 1 ? matches[0] : null;
+      const id = row?.type === 'oauth' && !isManagedAccount(row) ? row.id : undefined;
+      const { accessToken, refreshToken } = creds;
+      const owned = await validateResolvedManagedGrants(disk, { id, accessToken, refreshToken });
+      return owned ? id : undefined;
+    };
+    const importOwnerId = await verifyClaim();
+    if (!strict) await requireWorkingRouting(routing, upstreamFor({ type: 'oauth' }, config.upstream));
+    await upsertOAuthAccount(name, creds, 'import', routing, store, {
+      oauthRouting: strict ? strictOperationRoute(config, routing) : routing,
+      importOwnerId, verifyImportClaim: async () => {
+        if (await verifyClaim() !== importOwnerId) throw new Error('The OAuth credential owner changed; start the import again');
+      },
+    });
   });
 }
 
@@ -3859,6 +3899,7 @@ Usage: teamclaude [command] [options]
 
 Commands:
   server              Start the proxy server (default; --headless to skip the TUI)
+  ramp-in-migrate     Move an old rampIn journal and marker to the canonical config path
   import              Import credentials from Claude Code
   login               OAuth login via browser (over SSH: copy/paste, as --token)
   login --token       OAuth login via copy/paste (no local callback; for headless/remote)
@@ -4089,7 +4130,8 @@ function orgLabel(a) {
  * @param {boolean} [storeRouting] - false when `routing` was borrowed from the
  * existing entry rather than given with --routing: used, never written. True
  * with a null `routing` is `--routing none`: the entry's routing is cleared.
- * @param {{ fatal?: boolean, notify?: boolean, renew?: string | null, oauthRouting?: import('./account-egress.js').OAuthRoute, daemonPolicy?: DaemonOAuthPolicy }} [opts] The CLI exits on an
+ * @param {{ fatal?: boolean, notify?: boolean, renew?: string | null, oauthRouting?: import('./account-egress.js').OAuthRoute,
+ *   daemonPolicy?: DaemonOAuthPolicy, importOwnerId?: string, verifyImportClaim?: () => Promise<void> }} [opts] The CLI exits on an
  *   unidentifiable account and pokes a running server afterwards. The TUI's
  *   login runs INSIDE that server: it must survive a failed login (`fatal:
  *   false` throws instead) and reloads itself rather than over HTTP.
@@ -4099,7 +4141,7 @@ function orgLabel(a) {
  *   written (signInMatchesEntry).
  * @returns {Promise<{ action: 'updated' | 'added', name: string }>}
  */
-async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true, renew = null, oauthRouting = routing, daemonPolicy } = {}) {
+async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true, renew = null, oauthRouting = routing, daemonPolicy, importOwnerId, verifyImportClaim } = {}) {
   // Fetch profile to auto-name and deduplicate by account+org identity. A
   // credentials file is routinely past its access token's hour while its
   // refresh token is still good, so a stale token is renewed first and the
@@ -4117,6 +4159,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
   /** @type {{ creds: Record<string, any>, profile: Record<string, any> }} */
   const identified = longLived ? { creds, profile: { error: 'a long-lived token cannot read its profile', status: null } } : await profileForCredentials(creds, oauthRouting, {
     renew: async (c) => {
+      if (verifyImportClaim) await verifyImportClaim();
       const refresh = (/** @type {{budgetMs?: number}} */ o = {}) => refreshAccessToken(c.refreshToken, undefined, oauthRouting, o);
       const strict = daemonPolicy ? daemonPolicy.policy === 'inference-only' : await strictConfigOnDisk();
       if (daemonPolicy) requireEgressPolicy(readOAuthConfig(), daemonPolicy.policy);
@@ -4217,6 +4260,13 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
         a.providerBinding?.orgUuid === account.orgUuid)));
     if (managedMatch) throw new ConfigOpError('Select the managed account explicitly before signing in');
     let idx = findUpsertTarget(config.accounts.map((/** @type {Record<string, any>} */ a) => isManagedAccount(a) ? null : a), account);
+    if (importOwnerId) {
+      const owner = config.accounts.findIndex((/** @type {Record<string, any>} */ a) => a?.id === importOwnerId && !isManagedAccount(a));
+      if (owner < 0 || !signInMatchesEntry(config.accounts, owner, account)) {
+        throw new ConfigOpError('The OAuth credential does not match the selected import account');
+      }
+      idx = owner;
+    }
     if (renew != null) {
       // Checked against this fresh read, so an entry renamed or removed since
       // the sign-in started is not written to under its old name.

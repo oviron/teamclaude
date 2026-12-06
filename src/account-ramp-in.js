@@ -1,10 +1,10 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { open, readFile, rename, unlink } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { lstat, open, readdir, readFile, realpath, rename, unlink } from 'node:fs/promises';
+import { basename, dirname, join, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { managedScope } from './managed-account-config.js';
 import { resolveMaxUsage } from './model.js';
-import { acquireConfigFileLock } from './config.js';
+import { acquireConfigFileLock, canonicalConfigPath, getStatePath, withConfigLock } from './config.js';
 
 /** @typedef {import('./types.js').Attempt} Attempt */
 /** @typedef {import('./managed-account-config.js').ProviderBinding} ProviderBinding */
@@ -245,6 +245,13 @@ function digest(data) {
   return createHash('sha256').update(data).digest('hex');
 }
 
+/** @param {string} path */
+async function syncDirectory(path) {
+  const directory = await open(path, 'r');
+  try { await directory.sync(); }
+  finally { await directory.close(); }
+}
+
 /** @type {JournalIO} */
 const fileJournal = {
   read: path => readFile(path, 'utf8'),
@@ -259,12 +266,7 @@ const fileJournal = {
         await file.close();
       }
       if (!exclusive) await rename(temporary, path);
-      const directory = await open(dirname(path), 'r');
-      try {
-        await directory.sync();
-      } finally {
-        await directory.close();
-      }
+      await syncDirectory(dirname(path));
     } catch (error) {
       // A partially written initialization marker must prevent automatic reset.
       if (!exclusive) await unlink(temporary).catch(() => {});
@@ -324,6 +326,96 @@ function decodeJournal(text, identity) {
     budgets.set(budget.scope, { ...budget, config });
   }
   return budgets;
+}
+
+/** @param {string} configPath */
+function journalForConfig(configPath) {
+  return getStatePath(configPath) + '.ramp-in.json';
+}
+
+/** @param {string} configPath @param {string} [oldConfigPath] */
+export async function rampInJournalPaths(configPath, oldConfigPath = configPath) {
+  const path = resolve(oldConfigPath);
+  const oldName = join(await realpath(dirname(path)), basename(path));
+  const canonical = await canonicalConfigPath(configPath);
+  return { legacy: journalForConfig(oldName), current: journalForConfig(canonical), canonical, oldName };
+}
+
+/** @param {string} path */
+async function journalEntry(path) {
+  try { return await lstat(path); }
+  catch (error) { if (!missing(error)) throw error; return null; }
+}
+
+/** @param {string} path */
+async function hasJournalFiles(path) {
+  return Boolean(await journalEntry(path) || await journalEntry(path + '.initialized'));
+}
+
+/** @param {Awaited<ReturnType<typeof rampInJournalPaths>>} paths */
+export async function assertRampInJournalLocation({ legacy, current, canonical, oldName }) {
+  const migrationRequired = (/** @type {string} */ path) =>
+    new Error(`A rampIn journal or marker exists at the old config path ${JSON.stringify(path)}. Stop the daemon and run teamclaude ramp-in-migrate --from-config <old-config-path>.`);
+  if (legacy !== current && await hasJournalFiles(legacy)) throw migrationRequired(oldName);
+  // A launch through the canonical name may still have the former symlink
+  // alongside it. Only inspect links whose corresponding journal files exist.
+  for (const dir of new Set([dirname(canonical), dirname(oldName)])) {
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      if (!entry.isSymbolicLink()) continue;
+      const alias = join(dir, entry.name);
+      if (alias === oldName || !await hasJournalFiles(journalForConfig(alias))) continue;
+      const target = await realpath(alias).catch(error => {
+        if (missing(error)) return null;
+        throw error;
+      });
+      if (target === canonical) throw migrationRequired(alias);
+    }
+  }
+}
+
+/** @param {string} path */
+async function readMigrationFile(path) {
+  const entry = await journalEntry(path);
+  if (!entry) return null;
+  if (!entry.isFile()) throw new Error('rampIn migration requires regular journal and marker files');
+  return fileJournal.read(path);
+}
+
+/** @param {Awaited<ReturnType<typeof rampInJournalPaths>>} paths */
+export async function migrateRampInJournal({ legacy, current }) {
+  if (legacy === current) throw new Error('The old and current rampIn journal paths are the same');
+  if (await canonicalConfigPath(legacy) !== legacy || await canonicalConfigPath(current) !== current) {
+    throw new Error('rampIn migration requires distinct journal paths without file symlinks');
+  }
+  const [first, second] = [legacy, current].sort();
+  await withConfigLock(first, () => withConfigLock(second, async () => {
+    const oldMarker = legacy + '.initialized';
+    const newMarker = current + '.initialized';
+    const [oldData, oldId, newData, newId] = await Promise.all(
+      [legacy, oldMarker, current, newMarker].map(readMigrationFile),
+    );
+    if (oldData === null && oldId === null) throw new Error('No rampIn journal or marker exists at the old config path');
+    if (newId !== null && newData === null) throw new Error('The initialized destination rampIn journal is missing');
+    if ((oldData !== null && newData !== null && oldData !== newData) ||
+        (oldId !== null && newId !== null && oldId !== newId)) {
+      throw new Error('The old and current rampIn journals differ. Resolve the conflict before migration.');
+    }
+    // Keep the source intact until both destination files are durable. A
+    // retry can finish an interrupted copy or clean up one remaining source file.
+    const data = oldData ?? newData;
+    const id = oldId ?? newId;
+    if (!data || !id || !/^[\da-f-]{36}$/.test(id) ||
+        ((oldData === null || oldId === null) && (newData === null || newId === null))) {
+      throw new Error('rampIn migration requires a complete journal and initialization marker');
+    }
+    decodeJournal(data, id);
+    if (newData === null) await fileJournal.write(current, data, false);
+    if (newId === null) await fileJournal.write(newMarker, id, false);
+    await syncDirectory(dirname(current));
+    if (oldData !== null) await unlink(legacy);
+    if (oldId !== null) await unlink(oldMarker);
+    await syncDirectory(dirname(legacy));
+  }));
 }
 
 /** @param {Map<string, Budget>} budgets @param {Map<string, CompiledScope>} live @param {number} now */

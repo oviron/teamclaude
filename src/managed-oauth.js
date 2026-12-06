@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs';
 import { atomicConfigUpdate, canonicalConfigPath, getConfigPath, withConfigLock } from './config.js';
-import { checkAccountRouteWrite, guardAccountRoute } from './account-egress.js';
-import { commitManagedCredentials, confirmManagedBinding, requireManagedTarget, snapshotManagedTarget } from './managed-account-config.js';
+import { accountRouteVersion, checkAccountRouteWrite, guardAccountRoute, requireAccountRoute } from './account-egress.js';
+import { commitManagedCredentials, confirmManagedBinding, isManagedAccount, requireManagedTarget, snapshotManagedTarget } from './managed-account-config.js';
 import { fetchProfile, isTokenExpired } from './oauth.js';
+import { localListener } from './upstream-proxy.js';
+import { providerOf } from './provider.js';
 
 /** @typedef {import('./managed-account-config.js').ManagedLoginTarget} Target */
 /** @typedef {import('./account-egress.js').AccountRoute} Route */
@@ -32,6 +34,27 @@ export function managedLoginRoute(target, guard) {
     requireEgressPolicy(disk, target.egressPolicy);
     requireManagedTarget(disk, target);
   });
+}
+
+/** @param {Record<string, any>} config @param {Record<string, any>|null} account @param {Guard|null} guard */
+export function strictPanelLoginRoute(config, account, guard) {
+  const policy = config.proxy?.egressPolicy;
+  const listener = localListener(config);
+  const route = requireAccountRoute(account?.routing, { policy, listener });
+  const id = account?.id;
+  const version = account?.routeVersion;
+  const check = () => {
+    const disk = readOAuthConfig();
+    requireEgressPolicy(disk, policy);
+    if (!account) return;
+    const row = id && disk.accounts?.find((/** @type {Record<string, any>} */ entry) => entry?.id === id);
+    if (!row || isManagedAccount(row) || row.type !== 'oauth' || providerOf(row) !== 'anthropic' ||
+        accountRouteVersion(requireAccountRoute(row.routing, { policy, listener }), row.routeVersion) !== version) {
+      throw new Error('Login target or route changed; start again');
+    }
+  };
+  check();
+  return checkAccountRouteWrite(guardAccountRoute(route, guard, version), check);
 }
 
 /** @param {Record<string, any>} tokens @param {Route} route @param {typeof fetchProfile} [profile] */
@@ -76,11 +99,9 @@ export function persistManagedRefresh(target, sent, refresh, guard, profile = fe
       requireManagedTarget(current, snapshot);
     });
     const tokens = await refresh({}, route);
-    // Rotation consumed the original grant. Preserve a concurrent edit to the
-    // route and use the new route if verifying the replacement needs a read.
-    const latest = readOAuthConfig();
-    const proofTarget = snapshotManagedTarget(latest, currentGrant(latest, true));
-    const proofRoute = checkAccountRouteWrite(guardAccountRoute(proofTarget.route, guard, proofTarget.routeVersion), () => {
+    // The grant is already spent. Verification belongs to that exchange and
+    // uses its route. Future operations take the route now on disk.
+    const proofRoute = checkAccountRouteWrite(route, () => {
       currentGrant(readOAuthConfig(), true);
     });
     const binding = await confirmIssuedGrant(tokens, proofRoute, profile);
