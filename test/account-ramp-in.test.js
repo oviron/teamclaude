@@ -1,8 +1,10 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
-import { mkdtemp, readFile, rm, stat, unlink } from 'node:fs/promises';
+import { execFile } from 'node:child_process';
+import { mkdtemp, readFile, rm, stat, symlink, unlink } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
 import test from 'node:test';
 import { compileRampIn, createRampIn } from '../src/account-ramp-in.js';
 import { managedScope } from '../src/managed-account-config.js';
@@ -514,7 +516,6 @@ test('I/O reporting failure after replacement still restores the ambiguous recor
 
 test('disk journal is private; loss or corruption blocks even with initialization requested', async t => {
   const dir = await mkdtemp(join(tmpdir(), 'tc-ramp-test-'));
-  t.after(() => rm(dir, { recursive: true, force: true }));
   const diskPath = join(dir, 'ramp.json');
   const { ramp, row, boot, controller, reading, attempt } = harness(t, { journalPath: diskPath, disk: true });
   await boot();
@@ -530,8 +531,40 @@ test('disk journal is private; loss or corruption blocks even with initializatio
   await assert.rejects(ramp.finish(scopes[0].attempts[0].id, { kind: 'finished' }), { code: 'ENOENT' });
   await ramp.close();
   const restarted = controller();
+  t.after(() => rm(dir, { recursive: true, force: true }));
   await assert.rejects(restarted.restore([row], { initialize: true }), { code: 'ENOENT' });
   assert.ok(restarted.status(scope).reasons.includes('journal_unavailable'));
+});
+
+test('a second process cannot restore or overwrite an owned ramp journal through a symlink', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-ramp-owner-'));
+  const diskPath = join(dir, 'ramp.json');
+  const { ramp, row, boot, reading, attempt } = harness(t, { journalPath: diskPath, disk: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  await boot();
+  await ramp.observe(reading());
+  const request = attempt();
+  assert.equal((await ramp.tryReserve(request)).ok, true);
+  assert.equal(ramp.validateSend(request).ok, true);
+  const before = await readFile(diskPath, 'utf8');
+  const alias = join(dir, 'alias.json');
+  await symlink(diskPath, alias);
+  const run = promisify(execFile);
+  const restore = () => run(process.execPath, ['--input-type=module', '-e', `
+    import { createRampIn } from ${JSON.stringify(new URL('../src/account-ramp-in.js', import.meta.url).href)};
+    const journal = createRampIn({ journalPath: process.argv[1] });
+    const row = JSON.parse(process.argv[2]);
+    try {
+      await journal.restore([row]);
+      console.log(journal.status(${JSON.stringify(scope)}).uncertainSlots);
+    } finally { await journal.close(); }
+  `, alias, JSON.stringify(row)], {
+    env: { ...process.env, TEAMCLAUDE_CONFIG_LOCK_WAIT_MS: '1' }, signal: t.signal,
+  });
+  await assert.rejects(restore(), /ramp\.json\.lock is still held/);
+  assert.equal(await readFile(diskPath, 'utf8'), before);
+  await ramp.close();
+  assert.equal((await restore()).stdout.trim(), '1', 'the next owner recovers the open reservation');
 });
 
 test('checksum and duplicate journal scopes fail closed', async t => {

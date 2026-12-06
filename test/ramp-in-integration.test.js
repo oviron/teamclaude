@@ -165,3 +165,46 @@ test('one ramp probe with global quota probing off, dedup and no snapshot from U
   assert.equal(am.rampIn.status(account).quota.complete, true);
   assert.equal(am.rampIn.status(account).quota.fresh, true);
 });
+
+for (const rejected of [false, true]) {
+  test(`ramp probe ${rejected ? 'refreshes' : 'updates'} the original account after reindexing`, async t => {
+    const account = { index: 1, name: 'ramp', type: 'oauth', credential: 'mock-access', refreshToken: 'mock-refresh',
+      strictEgress: true, externalAccountId: 'published', rampIn: {}, providerBinding: { accountUuid: 'a', orgUuid: 'o' } };
+    const earlier = { index: 0 };
+    const later = { index: 2 };
+    const entered = gate(t.signal);
+    const release = gate(t.signal);
+    const versions = {};
+    const updates = [];
+    const forced = [];
+    const am = {
+      accounts: [earlier, account, later],
+      rampIn: {
+        async needProbe() { return { ticket: { id: 'one', versions }, bounds: { scopedWeekly: {} }, route: { kind: 'direct' } }; },
+        isCurrent(row, expected) { return this.am.accounts[row.index] === row && expected === versions; },
+        async invalidate() { entered.open(); await release.opened; },
+        controller: { async observe() { return true; }, endProbe() {} },
+      },
+      async ensureTokenFresh(index, force) { if (force) forced.push(this.accounts[index]); },
+      applyUsageData(index) { updates.push(this.accounts[index]); },
+    };
+    am.rampIn.am = am;
+    const prober = new Prober(am, { async probeFn(_token, _route, options) {
+      options.checkWrite();
+      if (rejected) return { status: 401, error: 'expired test credential' };
+      options.onPayload({});
+      entered.open();
+      await release.opened;
+      return { fiveHour: { utilization: 0 } };
+    } });
+    const probing = prober.probeAccount(account);
+    await entered.opened;
+    am.accounts.shift();
+    account.index = 0;
+    later.index = 1;
+    release.open();
+    await probing;
+    assert.deepEqual(updates, rejected ? [] : [account]);
+    assert.deepEqual(forced, rejected ? [account] : []);
+  });
+}

@@ -230,10 +230,9 @@ export class Prober {
       if (!probe) return;
       const { ticket, bounds, route } = probe;
       const { controller } = ramp;
-      const { index } = account;
       const startedAt = Date.now();
       this._recordAccount(account, { status: 'running', startedAt });
-      await this.am.ensureTokenFresh(index);
+      await this.am.ensureTokenFresh(account.index);
       // Refresh can change credentialsVersion. Release this ticket and let
       // the scheduler acquire one for the newly committed credentials.
       if (!ramp.isCurrent(account, ticket.versions) || !this._probeable(account) || isTokenExpired(account.expiresAt)) return;
@@ -268,7 +267,10 @@ export class Prober {
           : isRoutingFailure(error) || (error && 'code' in error && error.code === 'TEAMCLAUDE_EGRESS_UNVERIFIED') ? 'route'
           : undefined;
         if (failure) await ramp.invalidate(ticket.versions, failure);
-        if (error?.status === 401 && !this._checkRejected(account, error)) await this.am.ensureTokenFresh(index, true);
+        if (error?.status === 401 && !shutdown.aborted && ramp.isCurrent(account, ticket.versions) &&
+            this._probeable(account) && !this._checkRejected(account, error)) {
+          await this.am.ensureTokenFresh(account.index, true);
+        }
         this._recordAccount(account, { status: 'error', startedAt, finishedAt: Date.now(), error: 'Quota read failed' });
         return;
       }
@@ -278,9 +280,9 @@ export class Prober {
         ...ticket.versions, scope: ticket.scope, readStartedAt, observedAt: readStartedAt,
         windows: rampInQuotaWindows(payload, bounds),
       }, { probeId: ticket.id });
-      if (accepted && !shutdown.aborted && ramp.isCurrent(account, ticket.versions)) {
+      if (accepted && !shutdown.aborted && ramp.isCurrent(account, ticket.versions) && this._probeable(account)) {
         rememberResetReading(account, 'claude', { reset: parseResetStatus(payload?.cedar_ember) });
-        this.am.applyUsageData(index, usage);
+        this.am.applyUsageData(account.index, usage);
         const finishedAt = Date.now();
         this._recordAccount(account, { status: 'ok', error: null, startedAt, finishedAt, durationMs: finishedAt - startedAt });
       }

@@ -1195,7 +1195,10 @@ export async function startOAuthLogin({ loopback = true, routing = null, signal 
   const tokens = race.result.then(answer => {
     console.log('Exchanging authorization code for tokens...');
     return exchange(answer.code, answer.state, codeVerifier, answer.redirectUri, tokenEndpoint, routing, longLived ? LONG_LIVED_EXPIRES_IN : undefined);
-  }).then(creds => (longLived ? { accessToken: creds.accessToken, expiresAt: creds.expiresAt, ...creds.issuedTo, longLived: true } : creds));
+  }).then(creds => (longLived ? {
+    accessToken: creds.accessToken, expiresAt: creds.expiresAt, ...creds.issuedTo,
+    ...(routing && 'kind' in routing && { issuedTo: creds.issuedTo }), longLived: true,
+  } : creds));
   // Awaited by every caller; this only stops one that failed before awaiting
   // from leaving a later rejection unhandled, which would end the process.
   tokens.catch(() => {});

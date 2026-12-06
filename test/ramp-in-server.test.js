@@ -4,7 +4,7 @@ import http from 'node:http';
 import https from 'node:https';
 import net from 'node:net';
 import { EventEmitter, once } from 'node:events';
-import { mkdtemp, rm, unlink, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, realpath, rm, unlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -41,7 +41,9 @@ async function listen(t, server) {
 }
 
 async function fixture(t) {
-  const dir = await mkdtemp(join(tmpdir(), 'tc-ramp-server-'));
+  // The journal uses the canonical config directory. The preload below
+  // matches its filesystem calls by path, including the directory fsync.
+  const dir = await realpath(await mkdtemp(join(tmpdir(), 'tc-ramp-server-')));
   let daemon;
   t.after(async () => {
     await daemon?.stop();
@@ -349,6 +351,8 @@ for (const phase of ['before-write', 'after-write', 'after-send']) {
     `);
     const initialized = await f.start({ initialize: true });
     await initialized.stop();
+    const lockPath = `${f.journal}.lock`;
+    await assert.rejects(readFile(lockPath, 'utf8'), { code: 'ENOENT' });
     const env = phase === 'after-send' ? {} : {
       NODE_OPTIONS: `--import=${pathToFileURL(preload).href}`, RAMP_TEST_JOURNAL: f.journal, RAMP_TEST_PHASE: phase,
     };
@@ -363,11 +367,13 @@ for (const phase of ['before-write', 'after-write', 'after-send']) {
     }
     const exited = once(proxy.child, 'exit');
     proxy.child.kill('SIGKILL');
-    await exited;
+    assert.deepEqual(await exited, [null, 'SIGKILL']);
+    assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).pid, proxy.child.pid);
     await request;
     f.state.infer = call => call.json(200, {});
-    await f.start();
+    const restarted = await f.start();
     const restored = await f.rampStatus(s => s.quota.fresh);
+    assert.equal(JSON.parse(await readFile(lockPath, 'utf8')).pid, restarted.child.pid);
     const pending = phase === 'before-write' ? 0 : 1;
     assert.equal(restored.openSlots, pending);
     assert.equal(restored.uncertainSlots, pending);

@@ -139,6 +139,29 @@ export function validateManagedConfig(config, listener = localListener(config)) 
       scopes.add(key);
     }
   }
+  validateManagedGrants(config.accounts || []);
+}
+
+/** @param {Row[]} rows Disk, resolved or live rows. */
+export function validateManagedGrants(rows) {
+  for (const row of rows) {
+    if (!isManagedAccount(row) || isPendingGrant(row)) continue;
+    const binding = bindingOf(row.providerBinding);
+    const access = row.credential ?? row.accessToken;
+    for (const other of rows) {
+      if (!other || row === other || other.type !== 'oauth' || other.provider === 'codex' || other.upstream) continue;
+      if ((binding && ownsBinding(other, binding)) ||
+          (access && access === (other.credential ?? other.accessToken)) ||
+          (row.refreshToken && row.refreshToken === other.refreshToken)) {
+        throw new Error('Managed provider pair or credentials are already assigned');
+      }
+    }
+  }
+}
+
+/** @param {Row} row */
+function isPendingGrant(row) {
+  return row.importFrom || !row.providerBinding || !(row.credential ?? row.accessToken);
 }
 
 /** @param {ProviderBinding} binding */
@@ -164,6 +187,7 @@ export function configuredAccountRoute(config, row) {
  *   externalAccountId: string,
  *   providerBinding: ProviderBinding|null,
  *   credentialsVersion: number,
+ *   egressPolicy?: 'inference-only',
  *   route: import('./account-egress.js').AccountRoute,
  *   routeVersion: string,
  *   importFrom?: string
@@ -182,6 +206,7 @@ export function snapshotManagedTarget(config, row) {
     externalAccountId: row.externalAccountId,
     providerBinding: binding && Object.freeze(binding),
     credentialsVersion: row.credentialsVersion ?? 0,
+    egressPolicy: config.proxy?.egressPolicy,
     route,
     routeVersion: accountRouteVersion(route, row.routeVersion),
     importFrom: row.importFrom,
@@ -189,13 +214,14 @@ export function snapshotManagedTarget(config, row) {
 }
 
 /** @param {Row} config @param {ManagedLoginTarget} target */
-export function requireManagedTarget(config, target) {
+export function requireManagedTarget(config, target, { allowRouteChange = false } = {}) {
   const row = config.accounts.find((/** @type {Row} */ a) => a?.id === target.id && isManagedAccount(a));
   const live = row && snapshotManagedTarget(config, row);
   if (!live || live.externalAccountId !== target.externalAccountId ||
-      live.credentialsVersion !== target.credentialsVersion || live.routeVersion !== target.routeVersion ||
+      live.credentialsVersion !== target.credentialsVersion || live.egressPolicy !== target.egressPolicy ||
       live.importFrom !== target.importFrom || !sameBinding(live.providerBinding, target.providerBinding) ||
-      (target.route.kind === 'inherit' && target.route.fleet && !isDeepStrictEqual(target.route, live.route))) {
+      (!allowRouteChange && (live.routeVersion !== target.routeVersion ||
+        (target.route.kind === 'inherit' && target.route.fleet && !isDeepStrictEqual(target.route, live.route))))) {
     throw new Error('Managed login target changed; start again');
   }
   return row;
@@ -218,8 +244,11 @@ export function commitManagedCredentials(config, target, binding, tokens) {
   if (target.providerBinding && !sameBinding(binding, target.providerBinding)) throw new Error('OAuth account or organization does not match the selected account');
   if (config.accounts.some((/** @type {Row} */ a) => a && a.id !== target.id && ownsBinding(a, binding))) throw new Error('OAuth account and organization are already assigned');
   if (!nonblank(tokens.accessToken)) throw new Error('OAuth credential has no access token');
-  mirrorManagedCredentials(row, { ...tokens, providerBinding: binding, credentialsVersion: target.credentialsVersion + 1 });
-  delete row.importFrom;
+  const updated = { ...row };
+  mirrorManagedCredentials(updated, { ...tokens, providerBinding: binding, credentialsVersion: target.credentialsVersion + 1 });
+  delete updated.importFrom;
+  validateManagedGrants(config.accounts.map((/** @type {Row} */ other) => other === row ? updated : other));
+  mirrorManagedCredentials(row, updated);
   return row;
 }
 

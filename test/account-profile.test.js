@@ -10,6 +10,9 @@ import {
 import { createAttemptLifecycle } from '../src/upstream-fetch.js';
 import { EgressGuard } from '../src/egress-guard.js';
 import { requireAccountRoute, serverOperationFetch, strictCliRead, strictInferenceFetch } from '../src/account-egress.js';
+import { AccountManager } from '../src/account-manager.js';
+import { ROUTING_FAILED } from '../src/account-routing.js';
+import { forwardRequest } from '../src/server.js';
 
 const raw = {
   ua: 'claude-cli/2.1.335 (external, cli)', cliVersion: '2.1.335',
@@ -181,4 +184,26 @@ test('strict wire holds the first write through socket readiness and reservation
   await lifecycle.close();
   assert.deepEqual(writes, [attempt.bytes]);
   assert.equal(outcomes[0].outcome, 'finished');
+});
+
+test('a pinned route failure returns 503 and finalizes an unsent route failure', async t => {
+  const am = new AccountManager([{
+    id: 'one', name: 'one', type: 'oauth', accessToken: 'test-token', identity: raw,
+    routing: 'http://127.0.0.1:6789',
+  }], 0.98, { egressPolicy: 'inference-only' });
+  t.mock.method(http, 'request', () => {
+    const request = new EventEmitter();
+    request.end = () => assert.fail('request reached the first write');
+    globalThis.queueMicrotask(() => request.emit('error', Object.assign(new Error('test route refusal'), { code: ROUTING_FAILED })));
+    return request;
+  });
+  const req = { method: 'POST', url: '/v1/messages', headers: {}, httpVersionMajor: 1 };
+  const res = new http.ServerResponse(req);
+  const ctx = { tried: new Set(), model: 'test-model', pinnedIndex: 0, pinnedAccount: am.accounts[0], logLevel: 'off' };
+  const outcomes = [];
+  await forwardRequest(req, res, Buffer.from(JSON.stringify({ model: ctx.model, messages: [] })),
+    am, 'http://example.test', 0, { finishInferenceAttempt: (_attempt, result) => outcomes.push(result) },
+    'test-request', ctx, null, null);
+  assert.equal(res.statusCode, 503);
+  assert.deepEqual(outcomes.map(({ outcome, failure }) => ({ outcome, failure })), [{ outcome: 'unsent', failure: 'route' }]);
 });

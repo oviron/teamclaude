@@ -4,6 +4,7 @@ import { dirname, resolve } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import { managedScope } from './managed-account-config.js';
 import { resolveMaxUsage } from './model.js';
+import { acquireConfigFileLock } from './config.js';
 
 /** @typedef {import('./types.js').Attempt} Attempt */
 /** @typedef {import('./managed-account-config.js').ProviderBinding} ProviderBinding */
@@ -452,15 +453,17 @@ function fingerprint(attempt) {
 const journalOwners = new Set();
 
 /**
- * One controller owns the canonical journal path for the lifetime of the daemon.
- * The deployment must ensure one daemon per path across processes.
+ * The controller holds the journal's file lock from restore through close.
  * @param {{journalPath: string, clock?: () => number, journalIO?: JournalIO}} options
  */
 export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJournal }) {
-  const path = resolve(journalPath);
-  const marker = `${path}.initialized`;
-  if (journalOwners.has(path)) throw new Error('rampIn journal already has an owner');
-  journalOwners.add(path);
+  const ownerKey = resolve(journalPath);
+  let path = ownerKey;
+  let marker = `${path}.initialized`;
+  /** @type {Awaited<ReturnType<typeof acquireConfigFileLock>>|undefined} */
+  let fileOwner;
+  if (journalOwners.has(ownerKey)) throw new Error('rampIn journal already has an owner');
+  journalOwners.add(ownerKey);
   /** @type {Map<string, Budget>} */
   let budgets = new Map();
   /** @type {Map<string, CompiledScope>} */
@@ -529,6 +532,11 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
     restoring = true;
     return serial(async () => {
       try {
+        if (journalIO === fileJournal && !fileOwner) {
+          fileOwner = await acquireConfigFileLock(path);
+          path = fileOwner.path;
+          marker = `${path}.initialized`;
+        }
         let firstWrite = false;
         try {
           identity = await journalIO.read(marker);
@@ -946,7 +954,10 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
   function close() {
     if (closed) return tail;
     closed = true;
-    return serial(() => { journalOwners.delete(path); });
+    return serial(async () => {
+      try { await fileOwner?.release(); }
+      finally { journalOwners.delete(ownerKey); }
+    });
   }
 
   return { restore, configure, evaluate, tryReserve, validateSend, finish, invalidate, invalidateAfterReset, observe, needProbe, endProbe, status, close };

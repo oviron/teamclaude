@@ -3,6 +3,9 @@ import assert from 'node:assert/strict';
 import { mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import https from 'node:https';
+import { EventEmitter } from 'node:events';
+import { Readable } from 'node:stream';
 import { AccountManager } from '../src/account-manager.js';
 import { mergeAccountsForSave } from '../src/account-pairing.js';
 import { accountRouteVersion, oauthRouteFetch, requireAccountRoute, validateAccountRoute } from '../src/account-egress.js';
@@ -15,6 +18,9 @@ import { syncAccountsFromDisk } from '../src/sync-accounts.js';
 import { atomicConfigUpdate, withConfigLock } from '../src/config.js';
 import { createDashboardLogin } from '../src/dashboard-login.js';
 import { resetUpstreamProxy, setUpstreamProxy } from '../src/upstream-proxy.js';
+import { persistManagedRefresh } from '../src/managed-oauth.js';
+import { refreshAccessToken } from '../src/oauth.js';
+import { gate } from '../test-helpers/gate.js';
 
 const pair = { accountUuid: 'provider-account', orgUuid: 'provider-org' };
 const credentials = { accessToken: 'access-1', refreshToken: 'refresh-1', expiresAt: 4_000_000_000_000 };
@@ -187,6 +193,30 @@ test('dashboard resolves the selected target before opening OAuth and uses its s
   assert.deepEqual(await login.finish(start.id, 'mock-code'), { ok: true, action: 'updated', account: 'renamed' });
 });
 
+test('ordinary dashboard renewal uses the same account route for exchange and completion', async () => {
+  const route = requireAccountRoute('http://localhost:6789', { policy: proxy.egressPolicy });
+  let selected = route;
+  const login = createDashboardLogin({
+    chooseTarget: async () => null,
+    chooseRoute: name => {
+      assert.equal(name, 'ordinary');
+      return selected;
+    },
+    startLogin: async options => {
+      assert.equal(options.routing, route);
+      return { url: 'https://example.test/authorize', tokens: Promise.resolve(credentials), submit: () => true, settled: new Promise(() => {}) };
+    },
+    upsert: async (_tokens, { routing, account }) => {
+      assert.equal(routing, route);
+      return { action: 'updated', name: account };
+    },
+    reload: () => {},
+  });
+  const start = await login.start({ account: 'ordinary' });
+  selected = requireAccountRoute(null, { policy: proxy.egressPolicy });
+  assert.deepEqual(await login.finish(start.id, 'mock-code'), { ok: true, action: 'updated', account: 'ordinary' });
+});
+
 test('route validation distinguishes inherit, direct, proxy and errors at startup, add, reload and setRouting', async () => {
   const listener = { host: '127.0.0.1', port: proxy.port };
   const strict = { policy: proxy.egressPolicy, listener };
@@ -225,6 +255,113 @@ test('reload snapshots a manual route edit even without a configured route revis
   assert.equal(manager.accounts[0].routeVersion, snapshotManagedTarget(disk, disk.accounts[0]).routeVersion);
   assert.equal(manager.accounts[0].accountRoute.kind, 'proxy');
 });
+
+test('duplicate managed grants are rejected at startup, reload, add and config write after file resolution', async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-grant-'));
+  const path = join(dir, 'config.json');
+  const source = join(dir, 'credentials.json');
+  const previous = process.env.TEAMCLAUDE_CONFIG;
+  process.env.TEAMCLAUDE_CONFIG = path;
+  t.after(async () => {
+    if (previous === undefined) delete process.env.TEAMCLAUDE_CONFIG;
+    else process.env.TEAMCLAUDE_CONFIG = previous;
+    await rm(dir, { recursive: true, force: true });
+  });
+  const config = pending();
+  const [row] = config.accounts;
+  commitManagedCredentials(config, snapshotManagedTarget(config, row), pair, credentials);
+  const manager = new AccountManager(await resolveAccounts(config));
+  const fileRow = { name: 'file', id: 'file-entry', type: 'oauth', importFrom: source };
+  await writeFile(path, JSON.stringify(config));
+  const original = await readFile(path, 'utf8');
+  const withFile = { ...config, accounts: [row, fileRow] };
+  for (const duplicate of [
+    { ...credentials, accessToken: 'different-access' },
+    { ...credentials, refreshToken: 'different-refresh' },
+  ]) {
+    await writeFile(source, JSON.stringify(duplicate));
+    await assert.rejects(resolveAccounts(withFile), /credentials are already assigned/);
+    await assert.rejects(syncAccountsFromDisk(withFile, config, manager), /credentials are already assigned/);
+    assert.throws(() => manager.addAccount({ ...fileRow, ...duplicate }), /credentials are already assigned/);
+    await assert.rejects(atomicConfigUpdate(disk => { disk.accounts.push(fileRow); }), /credentials are already assigned/);
+    assert.equal(await readFile(path, 'utf8'), original);
+    assert.equal(manager.accounts.length, 1);
+  }
+  assert.throws(() => manager.addAccount({ ...fileRow, ...pair, accessToken: 'different-access' }), /provider pair/);
+});
+
+for (const stage of ['route before write', 'route after write', 'credentials after write', 'policy before write']) {
+  test(`managed refresh rechecks a change to ${stage}`, async t => {
+    const dir = await mkdtemp(join(tmpdir(), 'tc-refresh-route-'));
+    const path = join(dir, 'config.json');
+    const previous = process.env.TEAMCLAUDE_CONFIG;
+    process.env.TEAMCLAUDE_CONFIG = path;
+    t.after(async () => {
+      if (previous === undefined) delete process.env.TEAMCLAUDE_CONFIG;
+      else process.env.TEAMCLAUDE_CONFIG = previous;
+      await rm(dir, { recursive: true, force: true });
+    });
+    const config = pending();
+    const [row] = config.accounts;
+    commitManagedCredentials(config, snapshotManagedTarget(config, row), pair, credentials);
+    await writeFile(path, JSON.stringify(config));
+    const target = snapshotManagedTarget(config, row);
+    const created = gate(t.signal);
+    const sent = gate(t.signal);
+    const reply = gate(t.signal);
+    let request;
+    let writes = 0;
+    t.mock.method(https, 'request', (_url, _options, callback) => {
+      request = new EventEmitter();
+      request.destroy = error => {
+        request.destroyed = true;
+        if (error) request.emit('error', error);
+      };
+      request.end = body => {
+        writes++;
+        assert.equal(JSON.parse(body).refresh_token, credentials.refreshToken);
+        sent.open();
+        void reply.opened.then(() => {
+          const response = Readable.from([Buffer.from(JSON.stringify({
+            access_token: 'rotated-access', refresh_token: 'rotated-refresh', expires_in: 3600,
+          }))]);
+          Object.assign(response, { statusCode: 200, complete: true, headers: {} });
+          callback(response);
+        });
+      };
+      created.open();
+      return request;
+    });
+    const nextRoute = 'http://localhost:6789';
+    const refresh = persistManagedRefresh(target, credentials.refreshToken,
+      (opts, route) => refreshAccessToken(credentials.refreshToken, undefined, route, opts), null,
+      async (access, route) => {
+        assert.equal(access, 'rotated-access', 'proof uses the access token issued by the refresh');
+        assert.equal(route.proxy.port, 6789);
+        return pair;
+      });
+    const alreadySent = stage.endsWith('after write');
+    const replaced = stage === 'credentials after write';
+    const policyChange = stage === 'policy before write';
+    const result = alreadySent && !replaced ? refresh : assert.rejects(refresh, policyChange ? /requires a restart/ : /target changed/);
+    await created.opened;
+    const ready = () => request.emit('socket', Object.assign(new EventEmitter(), { encrypted: true, authorized: true }));
+    if (alreadySent) { ready(); await sent.opened; }
+    await atomicConfigUpdate(disk => {
+      if (policyChange) delete disk.proxy.egressPolicy;
+      else if (replaced) commitManagedCredentials(disk, target, pair, { ...credentials, refreshToken: 'replacement-refresh' });
+      else disk.accounts[0].routing = nextRoute;
+    });
+    if (!alreadySent) ready();
+    else reply.open();
+    await result;
+    const [saved] = JSON.parse(await readFile(path, 'utf8')).accounts;
+    assert.equal(saved.routing, policyChange || replaced ? null : nextRoute);
+    assert.equal(writes, alreadySent ? 1 : 0);
+    assert.equal(saved.refreshToken, replaced ? 'replacement-refresh' : alreadySent ? 'rotated-refresh' : credentials.refreshToken);
+    assert.equal(saved.credentialsVersion, alreadySent ? 2 : 1);
+  });
+}
 
 test('typed inherit keeps the legacy fleet selector and rejects HTTP redirects', async t => {
   t.after(resetUpstreamProxy);

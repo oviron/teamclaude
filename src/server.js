@@ -6232,6 +6232,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // of rotation briefly so the requests behind this one do not each pay the
     // same connect failure, and fail this one over below (isTransientUpstreamError).
     const routingFailed = isRoutingFailure(err);
+    if (routingFailed || code === 'TEAMCLAUDE_EGRESS_UNVERIFIED') lifecycle?.classify('route');
     if (clientLeft) console.log(`[TeamClaude] Client disconnected while waiting on "${account.name}" — upstream request cancelled`);
     else if (overloaded) console.error(`[TeamClaude] Upstream admission queue full (${describeConnectError(err)}) — 503 to the client, no account rotation`);
     else if (routingFailed) {
@@ -6307,7 +6308,6 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       a.index !== account.index && !ctx.tried.has(a) &&
       hostOf(a.upstream || upstream) !== thisHost &&
       accountManager._isAvailable(a, ctx.model));
-    if (code === 'TEAMCLAUDE_EGRESS_UNVERIFIED' || isRoutingFailure(err)) lifecycle?.classify('route');
     if (strict && ['TEAMCLAUDE_EGRESS_UNVERIFIED', 'TEAMCLAUDE_STALE_ATTEMPT', 'TEAMCLAUDE_ATTEMPT_DENIED'].includes(code ?? '')) {
       if (ctx.pinnedIndex == null && retryCount + 1 < maxRetries && !res.headersSent) {
         if (code === 'TEAMCLAUDE_ATTEMPT_DENIED') ctx.rampInDenied = true;

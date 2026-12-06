@@ -1,4 +1,4 @@
-import { decodeManagedAccount, isManagedAccount, isPendingLogin } from './managed-account-config.js';
+import { decodeManagedAccount, isManagedAccount, isPendingLogin, validateManagedGrants } from './managed-account-config.js';
 import { setRefreshTokenExpiry } from './refresh-token-expiry.js';
 import { importCredentials } from './oauth.js';
 import { importCodexCredentials, DEFAULT_CODEX_CREDENTIALS_PATH } from './codex-auth.js';
@@ -62,5 +62,33 @@ export async function resolveAccounts(config) {
       accounts.push(acct);
     }
   }
+  validateManagedGrants(accounts);
   return accounts;
+}
+
+/** @param {Record<string, any>} row */
+export function importsUnmanagedClaudeGrant(row) {
+  return row?.type === 'oauth' && row.importFrom && !isManagedAccount(row) && providerOf(row) === 'anthropic' && !row.upstream;
+}
+
+/**
+ * Check effective file-backed grants before saving or rotating a grant.
+ * @param {Record<string, any>} config
+ * @param {{id: string, accessToken?: string, refreshToken?: string}|null} [claim]
+ */
+export async function validateResolvedManagedGrants(config, claim = null) {
+  /** @type {Record<string, any>[]} */
+  const rows = config.accounts || [];
+  if (!rows.some(isManagedAccount)) return;
+  const resolved = await Promise.all(rows.map(async row => {
+    if (!importsUnmanagedClaudeGrant(row)) return row;
+    const credentials = await importCredentials(row.importFrom).catch(() => null);
+    return credentials?.accessToken ? { ...row, ...credentials } : row;
+  }));
+  validateManagedGrants(resolved);
+  if (claim && resolved.some(row => row && row.id !== claim.id &&
+      ((claim.accessToken && row.accessToken === claim.accessToken) ||
+       (claim.refreshToken && row.refreshToken === claim.refreshToken)))) {
+    throw new Error('This OAuth credential is already assigned');
+  }
 }

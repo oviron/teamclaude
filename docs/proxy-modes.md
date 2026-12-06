@@ -29,7 +29,8 @@ callback.net credential sync, sx.org provisioning, scheduled inference and
 automatic update checks are disabled. An enabled egress IP check uses the
 account route without client data or credentials. The policy covers
 TeamClaude traffic. A launched client and the browser opened for OAuth have
-their own network connections.
+their own network connections. If the local proxy is unavailable,
+`teamclaude run` refuses to launch the client even with `--auto-fallback`.
 
 The other examples on this page show legacy egress unless stated otherwise.
 

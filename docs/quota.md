@@ -557,8 +557,9 @@ allows its release. Retries reserve independently.
 
 For a new staged deployment, run the proxy once with `server --initialize-ramp-in`.
 Keep the journal (`<state-path>.ramp-in.json`) and its matching
-`.initialized` marker together. The journal tracks effective levels, cooldowns
-and attempt reservations across restarts. A failure before the reservation
+`.initialized` marker together beside the canonical config. The daemon holds
+the journal's `.lock` file from restore until shutdown. The journal tracks
+effective levels, cooldowns and attempt reservations across restarts. A failure before the reservation
 is committed leaves no send grant. A committed reservation whose outcome
 was lost is restored conservatively as possibly sent until accounted for.
 

@@ -7,6 +7,7 @@ import { performance } from 'node:perf_hooks';
 import { resolveUpstreamProxy, setUpstreamProxy } from './upstream-proxy.js';
 import { ensureAccountIds, accountIdsComplete } from './account-id.js';
 import { advanceRouteVersions, validateManagedConfig } from './managed-account-config.js';
+import { validateResolvedManagedGrants } from './resolve-accounts.js';
 import { envVar, NAME, LEGACY_NAME } from './brand.js';
 
 export function getConfigPath() {
@@ -27,8 +28,7 @@ export function getConfigPath() {
  * traffic — kept out of the hand-editable config so config stays clean and
  * isn't rewritten on every state save.
  */
-export function getStatePath() {
-  const cfg = getConfigPath();
+export function getStatePath(cfg = getConfigPath()) {
   return cfg.endsWith('.json') ? cfg.replace(/\.json$/, '.state.json') : cfg + '.state';
 }
 
@@ -373,15 +373,21 @@ export async function canonicalConfigPath(path) {
   }
 }
 
-/** @template T @param {string} configPath @param {(path: string) => T|Promise<T>} fn */
-export async function withConfigLock(configPath, fn) {
+/** @param {string} configPath */
+export async function acquireConfigFileLock(configPath) {
   const path = await canonicalConfigPath(configPath);
   const lockPath = `${path}.lock`;
   await acquireConfigLock(lockPath);
+  return { path, release: () => unlink(lockPath) };
+}
+
+/** @template T @param {string} configPath @param {(path: string) => T|Promise<T>} fn */
+export async function withConfigLock(configPath, fn) {
+  const { path, release } = await acquireConfigFileLock(configPath);
   try {
     return await fn(path);
   } finally {
-    await unlink(lockPath);
+    await release();
   }
 }
 
@@ -392,7 +398,10 @@ export async function saveConfig(config) {
   ensureAccountIds(config.accounts);
   // The proxy apiKey and every account's tokens live here: see writeJsonAtomic
   // for why this is not a plain writeFile.
-  await withConfigLock(path, canonical => writeJsonAtomic(canonical, config));
+  await withConfigLock(path, async canonical => {
+    await validateResolvedManagedGrants(config);
+    await writeJsonAtomic(canonical, config);
+  });
 }
 
 /**
@@ -414,6 +423,7 @@ export function atomicConfigUpdate(updater) {
     await updater(config);
     advanceRouteVersions(config, before);
     validateManagedConfig(config);
+    await validateResolvedManagedGrants(config);
     // A row the updater added (a login, an API key, an import) is written with
     // its id, minted here rather than by every reader. A row written without
     // one is given a fresh id by each read: the running server pairs its token
@@ -449,7 +459,10 @@ export function loadConfigPersistingIds(options) {
     }
     const needsIds = !accountIdsComplete(raw?.accounts);
     const config = configFromFile(raw, options);
-    if (needsIds) await writeJsonAtomic(canonical, config);
+    if (needsIds) {
+      await validateResolvedManagedGrants(config);
+      await writeJsonAtomic(canonical, config);
+    }
     return config;
   });
 }

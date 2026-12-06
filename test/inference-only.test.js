@@ -231,7 +231,13 @@ test('direct ignores fleet and sx, proxy refusal has no direct fallback, and leg
   const sx = { useByDefault() { assert.fail('strict request consulted sx'); }, isProvisioned() { assert.fail('unexpected sx dial'); } };
   const accounts = [makeAccount('direct'), makeAccount('proxy', { routing: proxyUrl })];
   const am = new AccountManager(accounts, 0.98, { egressPolicy: policy });
-  const port = await listen(t, createProxyServer(am, { proxy: { egressPolicy: policy }, upstream: up.url }, {}, sx));
+  const outcomes = [];
+  const finished = gate(t.signal);
+  const port = await listen(t, createProxyServer(am, { proxy: { egressPolicy: policy }, upstream: up.url }, {
+    finishInferenceAttempt: (_attempt, result) => {
+      if (result.outcome === 'unsent') { outcomes.push(result); finished.open(); }
+    },
+  }, sx));
   for (const fleet of [resolveUpstreamProxy({ upstreamProxy: proxyUrl }, {}), resolveUpstreamProxy({}, { HTTPS_PROXY: proxyUrl })]) {
     setUpstreamProxy(fleet);
     const res = await post(port, '/tc-acct/direct/v1/messages');
@@ -245,6 +251,8 @@ test('direct ignores fleet and sx, proxy refusal has no direct fallback, and leg
   await rejected.arrayBuffer();
   assert.equal(proxyCalls.length, 1);
   assert.equal(up.calls.length, 2);
+  await finished.opened;
+  assert.deepEqual(outcomes.map(({ outcome, failure }) => ({ outcome, failure })), [{ outcome: 'unsent', failure: 'route' }]);
   accepts = true;
   setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: proxyUrl }, {}));
   let legacySxChecks = 0;

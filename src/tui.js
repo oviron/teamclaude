@@ -1,4 +1,4 @@
-import { isManagedAccount, isPendingLogin, decodeManagedAccount } from './managed-account-config.js';
+import { isManagedAccount, isPendingLogin, decodeManagedAccount, validateManagedGrants } from './managed-account-config.js';
 import { requireAccountRoute } from './account-egress.js';
 import { createWriteStream } from 'node:fs';
 import { RESET_OPEN_TTL_MS } from './reset-readings.js';
@@ -2640,6 +2640,8 @@ export class TUI {
         return;
       }
       const idx = findUpsertTarget(this.config.accounts.map((/** @type {Record<string, any>} */ a) => isManagedAccount(a) ? null : a), entry);
+      const previous = idx >= 0 ? this.config.accounts[idx] : null;
+      validateManagedGrants([...this.am.accounts.filter((/** @type {Record<string, any>} */ a) => !previous || a.id !== previous.id), entry]);
 
       if (idx >= 0) {
         const prev = this.config.accounts[idx];

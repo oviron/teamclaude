@@ -25,12 +25,12 @@ async function cliFixture(t) {
   await writeFile(source, JSON.stringify({ claudeAiOauth: { accessToken: 'import-access', refreshToken: 'import-refresh', expiresAt: future } }));
   const read = async () => JSON.parse(await readFile(path, 'utf8'));
 
-  async function run(args, { profile = binding, tokens = binding, code, beforeCode } = {}) {
+  async function run(args, { profile = binding, tokens = binding, expiresIn = 3600, code, beforeCode } = {}) {
     const child = spawn(process.execPath, ['--import', preload, cli, ...args], {
       env: {
         ...process.env,
         TEAMCLAUDE_CONFIG: path,
-        TEAMCLAUDE_TEST_TOKEN_RESPONSE: JSON.stringify({ access_token: 'login-access', refresh_token: 'login-refresh', expires_in: 3600, account: { uuid: tokens.accountUuid }, organization: { uuid: tokens.orgUuid } }),
+        TEAMCLAUDE_TEST_TOKEN_RESPONSE: JSON.stringify({ access_token: 'login-access', refresh_token: 'login-refresh', expires_in: expiresIn, account: { uuid: tokens.accountUuid }, organization: { uuid: tokens.orgUuid } }),
         TEAMCLAUDE_TEST_PROFILE_RESPONSE: JSON.stringify({ account: { uuid: profile.accountUuid, email: 'different-name@example.test' }, organization: { uuid: profile.orgUuid } }),
       },
       stdio: ['pipe', 'pipe', 'pipe'],
@@ -74,17 +74,81 @@ test('named CLI import consumes the configured file once and keeps the selected 
   assert.equal(accounts[0].id, entry.id);
   assert.equal(accounts[0].name, entry.name);
   assert.equal(accounts[0].accountUuid, entry.externalAccountId);
-  assert.equal(accounts[0].accessToken, 'import-access');
+  assert.equal(accounts[0].accessToken, 'login-access');
+  assert.equal(accounts[0].refreshToken, 'login-refresh');
+  assert.match(out.stderr, /answered refresh_token/);
   assert.equal(accounts[0].credentialsVersion, 1);
   assert.deepEqual(accounts[0].providerBinding, binding);
   assert.equal(Object.hasOwn(accounts[0], 'importFrom'), false);
   assert.equal((await stat(path)).mode & 0o777, 0o600);
   await writeFile(source, JSON.stringify({ accessToken: 'replacement' }));
-  assert.equal((await read()).accounts[0].accessToken, 'import-access');
+  assert.equal((await read()).accounts[0].accessToken, 'login-access');
   const wrong = await run(['import', '--name', entry.name, '--from', source], { profile: { ...binding, orgUuid: 'wrong-org' } });
   assert.equal(wrong.status, 1);
   assert.match(wrong.stderr, /does not match/);
   assert.deepEqual((await read()).accounts, accounts);
+});
+
+test('managed import rejects a refresh token for a different account even when the old profile matches', async t => {
+  const { entry, read, run } = await cliFixture(t);
+  const before = await read();
+  const result = await run(['import', '--name', entry.name], { tokens: { ...binding, orgUuid: 'wrong-org' } });
+  assert.equal(result.status, 1, result.stdout);
+  assert.match(result.stderr, /answered refresh_token/);
+  assert.match(result.stderr, /evidence disagree/);
+  assert.deepEqual(await read(), before);
+});
+
+test('managed long-lived login saves the binding returned by the OAuth exchange', async t => {
+  const { entry, read, run } = await cliFixture(t);
+  const result = await run(['login', '--long-lived', '--name', entry.name], { code: 'mock-code', expiresIn: 31_536_000 });
+  assert.equal(result.status, 0, result.stderr);
+  const [row] = (await read()).accounts;
+  assert.deepEqual(row.providerBinding, binding);
+  assert.equal(row.longLived, true);
+  assert.equal(row.accessToken, 'login-access');
+  assert.equal(row.refreshToken, undefined);
+});
+
+test('run with an unavailable strict listener refuses auto-fallback before spawning Claude', async t => {
+  const { path, read } = await cliFixture(t);
+  const config = await read();
+  config.proxy = { port: 3456, egressPolicy: 'inference-only' };
+  await writeFile(path, JSON.stringify(config));
+  const fake = `data:text/javascript,${encodeURIComponent(`
+    import net from 'node:net';
+    import child from 'node:child_process';
+    import { EventEmitter } from 'node:events';
+    import { syncBuiltinESMExports } from 'node:module';
+    net.connect = () => {
+      const peer = new EventEmitter();
+      peer.setTimeout = () => {};
+      queueMicrotask(() => peer.emit('error', new Error('test listener unavailable')));
+      return peer;
+    };
+    child.spawnSync = () => { console.log('claude child started'); return { status: 0 }; };
+    syncBuiltinESMExports();
+  `)}`;
+  const launch = async () => {
+    const child = spawn(process.execPath, ['--import', fake, cli, 'run', '--no-mitm', '--auto-fallback'], {
+      env: { ...process.env, TEAMCLAUDE_CONFIG: path, TEAMCLAUDE_DISABLE_AUTOUPDATE: '1' },
+      signal: t.signal,
+    });
+    let output = '';
+    child.stdout.on('data', chunk => { output += chunk; });
+    child.stderr.on('data', chunk => { output += chunk; });
+    const [status] = await once(child, 'close');
+    return { status, output };
+  };
+  const strict = await launch();
+  assert.equal(strict.status, 1, strict.output);
+  assert.match(strict.output, /inference-only proxy is unavailable/);
+  assert.doesNotMatch(strict.output, /claude child started/);
+  delete config.proxy.egressPolicy;
+  await writeFile(path, JSON.stringify(config));
+  const legacy = await launch();
+  assert.equal(legacy.status, 0, legacy.output);
+  assert.match(legacy.output, /claude child started/);
 });
 
 test('named CLI login holds its selected ID across rename and refuses a route change during OAuth', async t => {

@@ -27,7 +27,7 @@ import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expir
 import { isLongLived } from './long-lived.js';
 import { describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
 import { requireAccountRoute, validateAccountRoute, accountRouteVersion, guardAccountRoute } from './account-egress.js';
-import { decodeManagedAccount, isManagedAccount, isPendingLogin, validateManagedConfig } from './managed-account-config.js';
+import { decodeManagedAccount, isManagedAccount, isPendingLogin, validateManagedConfig, validateManagedGrants } from './managed-account-config.js';
 import { envVar } from './brand.js';
 import { accountCredit, cycleBounds, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
@@ -7833,6 +7833,7 @@ export class AccountManager {
       const managedTarget = managed && {
         id: account.id, externalAccountId: account.externalAccountId,
         providerBinding: account.providerBinding, credentialsVersion: account.credentialsVersion,
+        egressPolicy: this.egressPolicy,
         route: account.accountRoute, routeVersion: account.routeVersion,
         importFrom: undefined,
       };
@@ -8161,12 +8162,13 @@ export class AccountManager {
   /**
    * Add a new account at runtime.
    */
-  addAccount(acctData) {
+  addAccount(acctData, { grantsAlreadyValidated = false } = {}) {
     const index = this.accounts.length;
     if (isManagedAccount(acctData) || this.egressPolicy) {
       validateManagedConfig({ proxy: { egressPolicy: this.egressPolicy }, accounts: [acctData] }, this.listener);
     }
     if (isPendingLogin(acctData)) return -1;
+    if (!grantsAlreadyValidated) validateManagedGrants([...this.accounts, acctData]);
     const account = makeAccount(acctData, index, this.listener, this.egressPolicy);
     if (this.egressGuard && account.accountRoute) guardAccountRoute(account.accountRoute, this.egressGuard, account.routeVersion ?? undefined);
     this.accounts.push(account);

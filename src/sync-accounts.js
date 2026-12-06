@@ -1,4 +1,5 @@
-import { decodeManagedAccount, isManagedAccount, isPendingLogin, mirrorManagedFields, mirrorManagedCredentials, validateManagedConfig } from './managed-account-config.js';
+import { decodeManagedAccount, isManagedAccount, isPendingLogin, mirrorManagedFields, mirrorManagedCredentials, validateManagedConfig, validateManagedGrants } from './managed-account-config.js';
+import { importsUnmanagedClaudeGrant } from './resolve-accounts.js';
 import { importCredentials } from './oauth.js';
 import { sameIdentity } from './identity.js';
 import { safeLine } from './safe-text.js';
@@ -69,8 +70,10 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
   const matches = (a, b) => isManagedAccount(a) || isManagedAccount(b)
     ? a?.id === b?.id && a?.externalAccountId === b?.externalAccountId
     : sameIdentity(a, b);
+  const managedPool = diskConfig.accounts.some(isManagedAccount);
+  const validateGrants = managedPool || accountManager.accounts.some(isManagedAccount);
   const imports = diskConfig.accounts.filter((/** @type {Record<string, any>} */ row) => row?.type === 'oauth' && row.importFrom && !isManagedAccount(row) &&
-    accountManager.accounts.some(account => matches(account, row)));
+    ((managedPool && importsUnmanagedClaudeGrant(row)) || accountManager.accounts.some(account => matches(account, row))));
   const importedCredentials = imports.length ? new Map(await Promise.all(imports.map(async (/** @type {Record<string, any>} */ row) => {
     try {
       return [row, await importCredentials(row.importFrom)];
@@ -79,6 +82,23 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
       return [row, null];
     }
   }))) : new Map();
+  const removed = removedAccountIds(memConfig);
+  if (validateGrants) {
+    const effective = diskConfig.accounts.filter((/** @type {Record<string, any>} */ row) => !removed.has(row?.id))
+      .map((/** @type {Record<string, any>} */ row) => {
+        const live = accountManager.accounts.find(account => matches(account, row));
+        if (isManagedAccount(row)) return live && !isPendingLogin(row) &&
+          live.credentialsVersion > (row.credentialsVersion ?? 0) ? live : row;
+        const credentials = importsUnmanagedClaudeGrant(row) ? importedCredentials.get(row) : row;
+        if (!live || !live.credential) return credentials?.accessToken ? { ...row, ...credentials } : row;
+        if (!credentials?.accessToken || (credentials.expiresAt && live.expiresAt && credentials.expiresAt < live.expiresAt &&
+            live.longLived === isLongLived(row))) return live;
+        return { ...row, ...credentials };
+    });
+    const localAdds = addedAccountIds(memConfig);
+    validateManagedGrants([...effective, ...accountManager.accounts.filter(account =>
+      localAdds.has(account.id) && !effective.some((/** @type {Record<string, any>} */ row) => matches(account, row)))]);
+  }
   // Greedy 1:1 pairing of disk entries to in-memory accounts, account+org aware.
   // Each disk entry claims at most one unclaimed manager account, so multiple
   // same-person/different-org entries pair correctly instead of all matching the
@@ -116,7 +136,6 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
   // save writes it back too. The ids are recorded for exactly that window
   // (cleared once the save lands), so a row naming one is the removal itself,
   // not a new account (#422).
-  const removed = removedAccountIds(memConfig);
   for (const diskRow of diskConfig.accounts) {
     if (diskRow?.id && removed.has(diskRow.id)) continue;
     const managed = isManagedAccount(diskRow);
@@ -171,7 +190,9 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
         }
       }
       if (pending) continue;
-      accountManager.addAccount(diskAcct);
+      const credentials = managedPool && importsUnmanagedClaudeGrant(diskAcct) ? importedCredentials.get(diskRow) : null;
+      if (managedPool && importsUnmanagedClaudeGrant(diskAcct) && !credentials?.accessToken) continue;
+      accountManager.addAccount(credentials ? { ...diskAcct, ...credentials } : diskAcct, { grantsAlreadyValidated: validateGrants });
       claimed.add(accountManager.accounts.length - 1);
       added++;
       console.log(cfgAcct

@@ -119,6 +119,14 @@ export function strictWireFetch(url, options, route) {
 }
 
 const routeGuards = new WeakMap();
+/** @type {WeakMap<AccountRoute, () => void>} */
+const routeWriteChecks = new WeakMap();
+
+/** @param {AccountRoute} route @param {() => void} check */
+export function checkAccountRouteWrite(route, check) {
+  routeWriteChecks.set(route, check);
+  return route;
+}
 
 /**
  * Bind a control operation's route snapshot to the instance's egress check.
@@ -158,7 +166,11 @@ export function strictCliRead(path) {
  */
 export async function serverOperationFetch(operation, url, options, route, legacyFetch = proxyFetch) {
   if (!route || !('kind' in route)) return legacyFetch(url, { ...options, routing: route });
-  if (!isStrictRoute(route)) return oauthRouteFetch(url, options, route);
+  const checkRoute = routeWriteChecks.get(route);
+  if (!isStrictRoute(route)) {
+    checkRoute?.();
+    return oauthRouteFetch(url, options, route);
+  }
   const target = new URL(url);
   const method = options.method ?? 'GET';
   const path = target.pathname + target.search;
@@ -178,12 +190,14 @@ export async function serverOperationFetch(operation, url, options, route, legac
   );
   if (!valid) throw new Error('Unsupported strict server operation');
   const guarded = routeGuards.get(route);
-  if (!guarded && !options.checkWrite) return oauthRouteFetch(url, options, route);
+  if (!guarded && !options.checkWrite && !checkRoute) return oauthRouteFetch(url, options, route);
+  checkRoute?.();
   const egressError = (/** @type {string} */ message) => Object.assign(new Error(message), { code: 'TEAMCLAUDE_EGRESS_UNVERIFIED' });
   if (guarded && !await guarded.guard.checkRoute(route, guarded.version)) throw egressError('Strict egress check failed');
   const response = await strictWireFetch(url, {
     ...options,
     checkWrite: () => {
+      checkRoute?.();
       if (guarded && !guarded.guard.routeIsPinned(guarded.version)) throw egressError('Strict egress check is no longer current');
       options.checkWrite?.();
     },

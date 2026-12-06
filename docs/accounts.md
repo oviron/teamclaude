@@ -190,7 +190,8 @@ the target ID. A successful sign-in writes the binding, tokens, expiry times
 and next `credentialsVersion` together, then reloads the running daemon.
 
 For a managed row, `importFrom` is an input to an explicit one-time import.
-The import verifies the binding, writes inline credentials and removes
+When the file includes a refresh token, the import confirms the binding
+using the renewed credentials. It writes inline credentials and removes
 `importFrom` in the same commit. Later edits to the source file have no
 effect. Let the running proxy own refresh for its managed credentials. Stop
 it before handing refresh ownership to another process.

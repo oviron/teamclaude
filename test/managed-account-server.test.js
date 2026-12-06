@@ -95,8 +95,15 @@ test('publish, OAuth login, inference, rename and republish keep one account and
   `);
   const mockedNetwork = { NODE_EXTRA_CA_CERTS: caFile, NODE_OPTIONS: `--import=${pathToFileURL(preload).href}` };
   const calls = [];
+  const callbackCalls = [];
+  const callbackPort = await localServer(t, http.createServer((req, res) => {
+    callbackCalls.push(req.url);
+    res.writeHead(500).end();
+  }));
+  await writeFile(join(dir, 'config.callback.json'), JSON.stringify({ access_token: 'store-test', client_id: 'mock' }), { mode: 0o600 });
   const binding = { accountUuid: 'mock-account', orgUuid: 'mock-org' };
   const proof = { account: { uuid: binding.accountUuid }, organization: { uuid: binding.orgUuid } };
+  const ordinaryProof = { account: { uuid: 'ordinary-account' }, organization: { uuid: 'ordinary-org' } };
   const usagePath = '/api/oauth/usage?cedar_ember=1';
   const showQuota = gate(t.signal);
   const connectAttempts = [];
@@ -111,6 +118,8 @@ test('publish, OAuth login, inference, rename and republish keep one account and
         res.setHeader('content-type', 'application/json');
         if (req.url === '/v1/oauth/token' && body.grant_type === 'authorization_code' && body.code === 'mock-code') {
           res.end(JSON.stringify({ ...proof, access_token: 'mock-stale', refresh_token: 'mock-refresh', expires_in: 3600 }));
+        } else if (req.url === '/v1/oauth/token' && body.grant_type === 'authorization_code' && body.code === 'ordinary-code') {
+          res.end(JSON.stringify({ ...ordinaryProof, access_token: 'ordinary-new', expires_in: 3600 }));
         } else if (req.url === '/v1/oauth/token' && body.grant_type === 'refresh_token' && body.refresh_token === 'mock-refresh') {
           res.end(JSON.stringify({ ...proof, access_token: 'mock-access', refresh_token: 'mock-rotated', expires_in: 3600 }));
         } else if (req.url === '/api/oauth/profile' && auth === 'Bearer mock-stale') {
@@ -118,6 +127,8 @@ test('publish, OAuth login, inference, rename and republish keep one account and
           res.end('{}');
         } else if (req.url === '/api/oauth/profile' && auth === 'Bearer mock-access') {
           res.end(JSON.stringify(proof));
+        } else if (req.url === '/api/oauth/profile' && auth === 'Bearer ordinary-new') {
+          res.end(JSON.stringify(ordinaryProof));
         } else if (req.url === usagePath && auth === 'Bearer mock-access') {
           await showQuota.opened;
           const window = { utilization: 0, resets_at: new Date(Date.now() + 300_000).toISOString() };
@@ -159,7 +170,7 @@ test('publish, OAuth login, inference, rename and republish keep one account and
     dir,
     signal: t.signal,
     args: ['--initialize-ramp-in'],
-    env: mockedNetwork,
+    env: { ...mockedNetwork, TEAMCLAUDE_CALLBACK_API_BASE: `http://127.0.0.1:${callbackPort}` },
     config: port => {
       const cfg = {
         proxy: { port, egressPolicy: 'inference-only', mcp: 'full', apiKey: 'mock-control' },
@@ -191,6 +202,9 @@ test('publish, OAuth login, inference, rename and republish keep one account and
   const local = (path, options) => fetch(`http://127.0.0.1:${server.port}${path}`, { signal: t.signal, ...options });
   const status = async () => (await local('/teamclaude/status')).json();
   const reload = () => local('/teamclaude/reload', { method: 'POST' });
+  const panel = (action, body) => local(`/teamclaude/login/${action}`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'x-api-key': 'mock-control' }, body: JSON.stringify(body),
+  });
   const infer = () => local('/v1/messages', {
     method: 'POST',
     headers: { 'content-type': 'application/json', authorization: 'Bearer mock-client' },
@@ -280,9 +294,12 @@ test('publish, OAuth login, inference, rename and republish keep one account and
   await assertInference('second');
   assert.deepEqual(inferenceCalls().map(call => call.label), ['first', 'first', 'second']);
 
+  const inProgress = await (await panel('start', {})).json();
+  assert.equal(inProgress.ok, true);
   cfg.proxy.egressPolicy = undefined;
   cfg.switchThreshold = 0.4;
   row.name = 'rejected-rename';
+  delete row.routing;
   await writeFile(server.configPath, JSON.stringify(cfg));
   const rejected = await reload();
   assert.equal(rejected.status, 409);
@@ -290,6 +307,16 @@ test('publish, OAuth login, inference, rename and republish keep one account and
   const current = await status();
   assert.equal(current.switchThreshold, 0.9);
   assert.equal(current.accounts[0].name, 'renamed');
+  const grantCount = calls.filter(call => call.grant).length;
+  const interrupted = await (await panel('finish', { id: inProgress.id, code: 'ordinary-code' })).json();
+  assert.equal(interrupted.ok, false);
+  assert.match(interrupted.error, /requires a restart/);
+  const managedLogin = await (await panel('start', { account: 'renamed', targetId: row.id })).json();
+  assert.equal(managedLogin.ok, false);
+  assert.match(managedLogin.error, /requires a restart/);
+  assert.deepEqual(callbackCalls, []);
+  assert.equal(calls.filter(call => call.grant).length, grantCount);
+  assert.ok(!connectAttempts.includes('fleet'));
 
   cfg.proxy.egressPolicy = 'inference-only';
   row.routing = `http://127.0.0.1:${server.port}`;
@@ -299,5 +326,19 @@ test('publish, OAuth login, inference, rename and republish keep one account and
   await invalid.arrayBuffer();
   assert.equal((await status()).accounts[0].name, 'renamed');
   assert.equal((await status()).switchThreshold, 0.9);
+  row.name = 'renamed';
+  row.routing = nextRouting;
+  cfg.accounts.push({ id: 'ordinary', name: 'ordinary', type: 'oauth', accountUuid: 'ordinary-account',
+    orgUuid: 'ordinary-org', accessToken: 'ordinary-old', routing });
+  await writeFile(server.configPath, JSON.stringify(cfg));
+  assert.equal((await reload()).status, 200);
+  const ordinaryStart = await (await panel('start', { account: 'ordinary' })).json();
+  assert.equal(ordinaryStart.ok, true, ordinaryStart.error);
+  const ordinaryFinish = await (await panel('finish', { id: ordinaryStart.id, code: 'ordinary-code' })).json();
+  assert.deepEqual(ordinaryFinish, { ok: true, account: 'ordinary', action: 'updated' });
+  assert.deepEqual(calls.filter(call => call.grant).at(-1),
+    { label: 'first', path: '/v1/oauth/token', auth: undefined, grant: 'authorization_code' });
+  assert.ok(calls.some(call => call.label === 'first' && call.path === '/api/oauth/profile' && call.auth === 'Bearer ordinary-new'));
+  assert.deepEqual(callbackCalls, []);
   assert.doesNotMatch(server.output(), /unexpected direct provider lookup/);
 });
