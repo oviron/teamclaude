@@ -262,6 +262,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     if (managed || memConfig.proxy?.egressPolicy) {
       mgr.identity = diskRow.identity;
       mgr.rampIn = diskRow.rampIn;
+      mgr.rampInBounds = managed ? diskRow.rampInBounds : undefined;
     }
     // Same for the prepaid-credit setting (api-credit.js), through the
     // constructor's own validation: an amount or a renewal day corrected on

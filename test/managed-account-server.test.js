@@ -1,12 +1,18 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
+import https from 'node:https';
+import net from 'node:net';
 import { once } from 'node:events';
-import { readFile, rm, writeFile } from 'node:fs/promises';
-import { spawnServer } from '../test-helpers/spawn-server.js';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { gate } from '../test-helpers/gate.js';
+import { spawnServer, waitForStatus } from '../test-helpers/spawn-server.js';
 import { oauthRouteFetch, requireAccountRoute } from '../src/account-egress.js';
 import { publishManagedAccount, commitManagedCredentials, snapshotManagedTarget } from '../src/managed-account-config.js';
 import { resetUpstreamProxy, setUpstreamProxy, resolveUpstreamProxy } from '../src/upstream-proxy.js';
+import { generateCertChain } from '../src/x509.js';
 
 async function localServer(t, server) {
   server.listen(0, '127.0.0.1');
@@ -56,35 +62,81 @@ test('direct control-plane calls bypass fleet and environment, never follow redi
   assert.equal(proxyRequests, 2, 'inherit still selects the fleet proxy');
 });
 
-test('a pending-only daemon serves status and 503, reload admits the signed-in row and rejects a mode switch atomically', async t => {
+test('a pending-only daemon serves status and 503, reload admits the signed-in row and rejects a mode switch atomically', { timeout: 25_000 }, async t => {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-managed-ramp-'));
+  let server;
+  t.after(async () => { await server?.stop(); await rm(dir, { recursive: true, force: true }); });
+  const ca = generateCertChain(['api.anthropic.com']);
+  const caFile = join(dir, 'ca.pem');
+  await writeFile(caFile, ca.caCertPem);
   const calls = [];
-  const upstreamPort = await localServer(t, http.createServer((req, res) => {
+  const usageCalls = [];
+  const showQuota = gate(t.signal);
+  const upstreamPort = await localServer(t, https.createServer({ cert: ca.leafCertPem, key: ca.leafKeyPem }, async (req, res) => {
+    if (req.url === '/api/oauth/usage?cedar_ember=1') {
+      usageCalls.push(req.headers.authorization);
+      await showQuota.opened;
+      const window = { utilization: 0, resets_at: new Date(Date.now() + 300_000).toISOString() };
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ five_hour: window, seven_day: window, limits: [] }));
+      return;
+    }
+    if (req.url !== '/v1/messages') {
+      res.writeHead(404);
+      res.end();
+      return;
+    }
     calls.push(req.headers.authorization);
     res.writeHead(200, { 'content-type': 'application/json' });
     res.end('{}');
   }));
-  const server = await spawnServer({
+  const tunnel = http.createServer();
+  tunnel.on('connect', (req, socket, head) => {
+    if (req.url !== 'api.anthropic.com:443') return socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+    const target = net.connect(upstreamPort, '127.0.0.1');
+    socket.once('error', () => target.destroy());
+    socket.once('close', () => target.destroy());
+    target.once('error', () => socket.destroy());
+    target.once('close', () => socket.destroy());
+    target.once('connect', () => {
+      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head.length) target.write(head);
+      socket.pipe(target).pipe(socket);
+    });
+  });
+  const routing = `http://127.0.0.1:${await localServer(t, tunnel)}`;
+  server = await spawnServer({
+    dir,
     signal: t.signal,
+    args: ['--initialize-ramp-in'],
+    env: { NODE_EXTRA_CA_CERTS: caFile },
     config: port => {
       const cfg = {
         proxy: { port, egressPolicy: 'inference-only', mcp: 'full', apiKey: 'mock-control' },
-        upstream: `http://127.0.0.1:${upstreamPort}`,
+        upstream: 'https://api.anthropic.com',
         upstreamProxy: false,
         switchThreshold: 0.9,
         accounts: [],
       };
-      publishManagedAccount(cfg, {
-        externalAccountId: 'published', rampIn: { level: 0 },
+      const row = publishManagedAccount(cfg, {
+        externalAccountId: 'published', routing, rampIn: { level: 0 },
         identity: {
           cliVersion: '2.1.335', ua: 'claude-cli/2.1.335 (external, cli)',
           anthropicVersion: '2023-06-01', anthropicBetas: ['oauth-2025-04-20'],
           xApp: 'cli', platform: { os: 'Linux', arch: 'x64' },
         },
       });
+      row.rampInBounds = {
+        modelWindows: { 'claude-sonnet-4-6': [] },
+        upperBounds: { '/v1/messages': { fiveHour: 0.01, sevenDay: 0.01 } },
+        externalUpper: { fiveHour: 0, sevenDay: 0 },
+        roundingUpper: { fiveHour: 0, sevenDay: 0 },
+        concurrentLimit: 2,
+        accountingLagMs: 2000,
+      };
       return cfg;
     },
   });
-  t.after(async () => { await server.stop(); await rm(server.dir, { recursive: true, force: true }); });
   const local = (path, options) => fetch(`http://127.0.0.1:${server.port}${path}`, options);
   const status = async () => (await local('/teamclaude/status')).json();
   const reload = () => local('/teamclaude/reload', { method: 'POST' });
@@ -102,6 +154,7 @@ test('a pending-only daemon serves status and 503, reload admits the signed-in r
   assert.equal(refusal.status, 503);
   await refusal.arrayBuffer();
   assert.deepEqual(calls, []);
+  assert.deepEqual(usageCalls, []);
 
   const cfg = JSON.parse(await readFile(server.configPath, 'utf8'));
   const row = cfg.accounts[0];
@@ -112,6 +165,17 @@ test('a pending-only daemon serves status and 503, reload admits the signed-in r
   const ok = await reload();
   assert.deepEqual(await ok.json(), { ok: true, added: 1, removed: 0 });
   assert.equal((await status()).accounts[0].id, row.id);
+  const awaitingQuota = await infer();
+  assert.equal(awaitingQuota.status, 503);
+  await awaitingQuota.arrayBuffer();
+  assert.deepEqual(calls, []);
+
+  showQuota.open();
+  const admitted = await waitForStatus(server.port, s => s.accounts[0]?.rampIn?.quota.fresh === true, {
+    stopWhen: () => t.signal.aborted || server.child.exitCode !== null || server.child.signalCode !== null,
+  });
+  assert.ok(admitted, server.output());
+  assert.equal(usageCalls[0], 'Bearer mock-access');
   const response = await infer();
   assert.equal(response.status, 200);
   await response.arrayBuffer();

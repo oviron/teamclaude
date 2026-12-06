@@ -178,12 +178,14 @@ export async function serverOperationFetch(operation, url, options, route, legac
   );
   if (!valid) throw new Error('Unsupported strict server operation');
   const guarded = routeGuards.get(route);
-  if (!guarded) return oauthRouteFetch(url, options, route);
-  if (!await guarded.guard.checkRoute(route, guarded.version)) throw new Error('Strict egress check failed');
+  if (!guarded && !options.checkWrite) return oauthRouteFetch(url, options, route);
+  const egressError = (/** @type {string} */ message) => Object.assign(new Error(message), { code: 'TEAMCLAUDE_EGRESS_UNVERIFIED' });
+  if (guarded && !await guarded.guard.checkRoute(route, guarded.version)) throw egressError('Strict egress check failed');
   const response = await strictWireFetch(url, {
     ...options,
     checkWrite: () => {
-      if (!guarded.guard.routeIsPinned(guarded.version)) throw new Error('Strict egress check is no longer current');
+      if (guarded && !guarded.guard.routeIsPinned(guarded.version)) throw egressError('Strict egress check is no longer current');
+      options.checkWrite?.();
     },
   }, route);
   if (response.status >= 300 && response.status < 400) {

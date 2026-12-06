@@ -1,3 +1,4 @@
+import { rampInVersions, usesRampIn } from './ramp-in-integration.js';
 import { canonicalOriginForm, compileIdentity, inferenceEndpoint, normalizeInference, parseInferenceBody, validateInferenceHeaders } from './account-profile.js';
 import { strictInferenceFetch, strictOrigin, strictRouteFor } from './account-egress.js';
 import { managedScope } from './managed-account-config.js';
@@ -4793,6 +4794,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     return;
   }
   if (!account) {
+    if (ctx.rampInDenied && !res.headersSent) {
+      ctx.status = 503;
+      return strictRefusal(res, 503, 'Inference attempt could not be admitted');
+    }
     const reachable = (ctx.pinnedIndex != null
       ? [accountManager.accounts[ctx.pinnedIndex]].filter(Boolean)
       : candidateAccounts(accountManager, ctx.model, ctx.provider)).filter(a => !a.disabled && !a.cordoned);
@@ -5204,7 +5209,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     const { credentialsVersion, routeVersion, credential, inferenceQuotaEpoch } = account;
     const policyKey = (/** @type {string} */ identityVersion) => createHash('sha256')
       .update(JSON.stringify([identityVersion, account.modelMap, account.stripRequestFields, account.rampIn])).digest('hex');
-    const policyVersion = policyKey(identity.version);
+    const policyVersion = usesRampIn(account) ? rampInVersions(account).policyVersion : policyKey(identity.version);
     const bindingKey = () => account.providerBinding ? managedScope(account.providerBinding)
       : JSON.stringify([DEFAULT_PROVIDER, account.accountUuid, account.orgUuid, account.id ?? account.name]);
     const scope = bindingKey();
@@ -5228,7 +5233,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
           account.routeVersion !== routeVersion ||
           account.inferenceResetPending || account.inferenceQuotaEpoch !== inferenceQuotaEpoch ||
           bindingKey() !== scope ||
-          policyKey(compileIdentity(account.identity).version) !== policyVersion) {
+          compileIdentity(account.identity).version !== identity.version ||
+          (usesRampIn(account) ? rampInVersions(account).policyVersion : policyKey(identity.version)) !== policyVersion) {
         throw Object.assign(new Error('Account changed while preparing inference'), { code: 'TEAMCLAUDE_STALE_ATTEMPT' });
       }
     };
@@ -5412,6 +5418,23 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
     // account-wide block. The same body-idle deadline as the relay applies;
     // a timed-out read cancels the stream and takes the transport failure path.
     const status = upstreamRes.status;
+    if (status === 401) lifecycle?.classify('credentials');
+    if (status === 429 && lifecycle && usesRampIn(account)) {
+      // Only a rejected common window with a provider epoch identifies a
+      // durable account-level episode. Retry-After alone can be request/IP scoped.
+      const rejected = ['7d', '5h'].filter(key =>
+        rateLimitHeaders[`anthropic-ratelimit-unified-${key}-status`] === 'rejected');
+      const episode = rejected.map(key => {
+        const raw = rateLimitHeaders[`anthropic-ratelimit-unified-${key}-reset`];
+        const epoch = Number(raw);
+        return /^\d+$/.test(raw ?? '') && Number.isSafeInteger(epoch) && epoch > 0 ? `${key}:${epoch}` : null;
+      }).find(Boolean);
+      if (episode) lifecycle.classify('account_429', episode);
+      else if (!rejected.length && (upstreamRes.headers.get('x-should-retry')?.trim().toLowerCase() === 'false' ||
+          (!upstreamRes.headers.has('retry-after') && Object.keys(rateLimitHeaders).length === 0))) {
+        lifecycle.classify('request_429');
+      }
+    }
     if ([400, 402, 403, 429].includes(status) && upstreamBody && !res.headersSent
         && isJsonContentType(upstreamRes.headers.get('content-type'))) {
       const inspected = await holdBody(upstreamBody, ERROR_BODY_INSPECTION_LIMIT);
@@ -5848,6 +5871,7 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       const peeked = await readErrorBody(peek);
       const refusal = accountRefusal(400, peeked);
       if (refusal) {
+        lifecycle?.classify('credentials');
         await rest.cancel();
         accountManager.markRefused(account, refusal);
         recordRefusal(ctx, account, 400);
@@ -5908,6 +5932,8 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
         ? accountManager.markEntitlementDenied(account.index, { detail: upstreamErrorMessage(responseBody), epoch: entitlementEpoch })
         : null;
       const refusal = account.type === 'oauth' ? accountRefusal(403, responseBody) : null;
+      if (entitlementDenied) lifecycle?.classify('entitlement');
+      else if (refusal || !isOAuthScopeInsufficient(responseBody)) lifecycle?.classify('credentials');
       if (refusal) accountManager.markRefused(account, refusal);
       const verification = account.type === 'oauth' && responseBody != null
         ? oauthVerificationHold(responseBody)
@@ -6281,8 +6307,10 @@ export async function forwardRequest(req, res, body, accountManager, upstream, r
       a.index !== account.index && !ctx.tried.has(a) &&
       hostOf(a.upstream || upstream) !== thisHost &&
       accountManager._isAvailable(a, ctx.model));
+    if (code === 'TEAMCLAUDE_EGRESS_UNVERIFIED' || isRoutingFailure(err)) lifecycle?.classify('route');
     if (strict && ['TEAMCLAUDE_EGRESS_UNVERIFIED', 'TEAMCLAUDE_STALE_ATTEMPT', 'TEAMCLAUDE_ATTEMPT_DENIED'].includes(code ?? '')) {
       if (ctx.pinnedIndex == null && retryCount + 1 < maxRetries && !res.headersSent) {
+        if (code === 'TEAMCLAUDE_ATTEMPT_DENIED') ctx.rampInDenied = true;
         ctx.tried.add(account);
         return retry(retryCount + 1, route);
       }

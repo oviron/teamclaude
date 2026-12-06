@@ -763,12 +763,14 @@ export function normalizeUsageBucket(bucket) {
  * limit), or { error, status } on failure.
  * @param {string} accessToken
  * @param {import('./account-egress.js').OAuthRoute} [routing] - the account's own egress proxy
- * @param {{ fetchImpl?: Function, now?: number, onPayload?: (data: any) => void }} [opts] `now` is the clock the
+ * @param {{ fetchImpl?: Function, now?: number, onPayload?: (data: any) => void, signal?: AbortSignal, checkWrite?: () => void }} [opts] `now` is the clock the
  *   banked-reset expiry is judged against; tests pin it.
  */
-export async function fetchUsage(accessToken, routing = null, { fetchImpl = proxyFetch, now = Date.now(), onPayload } = {}) {
+export async function fetchUsage(accessToken, routing = null, { fetchImpl = proxyFetch, now = Date.now(), onPayload, signal, checkWrite } = {}) {
   try {
     const res = await serverOperationFetch('usage', USAGE_URL, {
+      ...(signal && { signal }),
+      ...(checkWrite && { checkWrite }),
       headers: {
         'Authorization': `Bearer ${accessToken}`,
         'anthropic-beta': OAUTH_USAGE_BETA,
@@ -794,7 +796,7 @@ export async function fetchUsage(accessToken, routing = null, { fetchImpl = prox
     onPayload?.(data);
     return normalizeUsagePayload(data, now);
   } catch (err) {
-    return { error: err.message || String(err), status: null };
+    return { error: err.message || String(err), status: null, ...(checkWrite && { code: err.code }) };
   }
 }
 

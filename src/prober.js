@@ -1,3 +1,5 @@
+import { rampInQuotaWindows, usesRampIn } from './ramp-in-integration.js';
+import { isRoutingFailure } from './account-routing.js';
 import { strictRouteFor } from './account-egress.js';
 // Opt-in background quota probe.
 //
@@ -8,7 +10,7 @@ import { strictRouteFor } from './account-egress.js';
 // scheduler, warmer.js); the proxy is otherwise passive. Unlike keep-warm, this
 // probe reads a zero-spend endpoint and never consumes message quota.
 
-import { fetchUsage } from './oauth.js';
+import { fetchUsage, isTokenExpired } from './oauth.js';
 import { parseResetStatus } from './claude-resets.js';
 import { rememberResetReading } from './reset-readings.js';
 import { fetchBackendQuota, hasBackendQuota } from './backend-quota.js';
@@ -84,6 +86,8 @@ export class Prober {
     this.timeoutMs = timeoutMs;
     this.log = log;
     this.timer = null;
+    this.rampTimer = null;
+    this.rampAbort = new AbortController();
     this._running = false;
     this.lastRunStartedAt = null;
     this.lastRunFinishedAt = null;
@@ -93,6 +97,12 @@ export class Prober {
 
   start() {
     if (this.intervalMs > 0) this.reschedule(this.intervalMs);
+    if (this.am.rampIn) {
+      this.rampAbort = new AbortController();
+      this._probeRampInAccounts();
+      this.rampTimer = setInterval(() => this._probeRampInAccounts(), 1000);
+      this.rampTimer.unref?.();
+    }
   }
 
   /** Change interval at runtime (0 = off). Probes once immediately when on. */
@@ -117,6 +127,8 @@ export class Prober {
   }
 
   stop() {
+    if (this.rampTimer) { clearInterval(this.rampTimer); this.rampTimer = null; }
+    this.rampAbort.abort();
     if (this.timer) { clearInterval(this.timer); this.timer = null; }
     this.nextRunAt = null;
   }
@@ -199,7 +211,88 @@ export class Prober {
     return this.am.egressPolicy === 'inference-only' ? strictRouteFor(account) : account.routing ?? null;
   }
 
+  _probeRampInAccounts() {
+    for (const account of this.am.accounts) {
+      if (usesRampIn(account) && this._probeable(account) && this._isProbeTarget(account)) {
+        void this.probeAccount(account);
+      }
+    }
+  }
+
+  /** @param {Record<string, any>} account */
+  async _probeRampIn(account) {
+    const ramp = this.am.rampIn;
+    const shutdown = this.rampAbort.signal;
+    let probe;
+    try {
+      if (shutdown.aborted || !this._probeable(account) || !this._isProbeTarget(account)) return;
+      probe = await ramp.needProbe(account);
+      if (!probe) return;
+      const { ticket, bounds, route } = probe;
+      const { controller } = ramp;
+      const { index } = account;
+      const startedAt = Date.now();
+      this._recordAccount(account, { status: 'running', startedAt });
+      await this.am.ensureTokenFresh(index);
+      // Refresh can change credentialsVersion. Release this ticket and let
+      // the scheduler acquire one for the newly committed credentials.
+      if (!ramp.isCurrent(account, ticket.versions) || !this._probeable(account) || isTokenExpired(account.expiresAt)) return;
+      let readStartedAt;
+      /** @type {any} */
+      let payload;
+      const abort = new AbortController();
+      const stop = () => abort.abort(shutdown.reason);
+      if (shutdown.aborted) stop();
+      else shutdown.addEventListener('abort', stop, { once: true });
+      const timeout = setTimeout(() => abort.abort(new Error('Quota probe timed out')), this.timeoutMs);
+      timeout.unref?.();
+      const signal = abort.signal;
+      const usage = await this.probeFn(account.credential, route, {
+        signal,
+        checkWrite: () => {
+          signal.throwIfAborted();
+          if (!ramp.isCurrent(account, ticket.versions) || !this._probeable(account) || isTokenExpired(account.expiresAt)) {
+            throw new Error('Quota probe account changed before send');
+          }
+          readStartedAt = Date.now();
+        },
+        onPayload: data => { payload = data; },
+      }).finally(() => {
+        clearTimeout(timeout);
+        shutdown.removeEventListener('abort', stop);
+      });
+      if (shutdown.aborted || !ramp.isCurrent(account, ticket.versions)) return;
+      if (!usage || 'error' in usage || readStartedAt === undefined) {
+        const error = usage && 'error' in usage ? usage : null;
+        const failure = error?.status === 401 ? 'credentials'
+          : isRoutingFailure(error) || (error && 'code' in error && error.code === 'TEAMCLAUDE_EGRESS_UNVERIFIED') ? 'route'
+          : undefined;
+        if (failure) await ramp.invalidate(ticket.versions, failure);
+        if (error?.status === 401 && !this._checkRejected(account, error)) await this.am.ensureTokenFresh(index, true);
+        this._recordAccount(account, { status: 'error', startedAt, finishedAt: Date.now(), error: 'Quota read failed' });
+        return;
+      }
+      // Provider observations have no watermark. The first possible write is
+      // the lower bound on observation time, even if the body arrives later.
+      const accepted = await controller.observe({
+        ...ticket.versions, scope: ticket.scope, readStartedAt, observedAt: readStartedAt,
+        windows: rampInQuotaWindows(payload, bounds),
+      }, { probeId: ticket.id });
+      if (accepted && !shutdown.aborted && ramp.isCurrent(account, ticket.versions)) {
+        rememberResetReading(account, 'claude', { reset: parseResetStatus(payload?.cedar_ember) });
+        this.am.applyUsageData(index, usage);
+        const finishedAt = Date.now();
+        this._recordAccount(account, { status: 'ok', error: null, startedAt, finishedAt, durationMs: finishedAt - startedAt });
+      }
+    } catch {
+      this._recordAccount(account, { status: 'error', finishedAt: Date.now(), error: 'Quota read failed' });
+    } finally {
+      if (probe) ramp.controller.endProbe(probe.ticket.scope, probe.ticket.id);
+    }
+  }
+
   async probeAccount(account) {
+    if (this.am.rampIn && usesRampIn(account)) return this._probeRampIn(account);
     if (this.am.egressPolicy === 'inference-only' && !this._isProbeTarget(account)) return;
     const startedAt = Date.now();
     this._recordAccount(account, { status: 'running', startedAt });

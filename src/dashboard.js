@@ -1460,6 +1460,18 @@ ${SHARED_HELPERS}
       head.appendChild(ctlReset);
     }
     card.appendChild(head);
+    if (a.rampIn) {
+      var ramp = a.rampIn;
+      var quota = !ramp.quota.complete ? 'incomplete' : ramp.quota.fresh ? 'fresh' : 'stale';
+      var reasons = ramp.reasons.slice();
+      if (ramp.lastRefusal) reasons.push([ramp.lastRefusal.reason, ramp.lastRefusal.window].filter(Boolean).join(' / '));
+      var earliest = ramp.promotion ? new Date(ramp.promotion.earliestAt) : null;
+      var next = earliest && Number.isFinite(earliest.getTime()) ? ' · next ≥ ' + earliest.toISOString() +
+        ' (' + ramp.promotion.successesNeeded + ' successes needed)' : '';
+      card.appendChild(el('div', 'meta', 'Ramp ' + (ramp.level == null ? '–' : ramp.level) +
+        ' · quota ' + quota + ' · slots ' + ramp.openSlots + ' (' + ramp.uncertainSlots + ' uncertain)' +
+        (reasons.length ? ' · ' + Array.from(new Set(reasons)).join(', ') : '') + next));
+    }
     // A cordon is the badge's to say: the account still serves what is on it.
     if (a.unavailable && a.unavailable !== 'cordoned') {
       var blockedText = 'blocked: ' + (UNAVAILABLE_TEXT[a.unavailable] || a.unavailable);

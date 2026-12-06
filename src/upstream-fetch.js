@@ -298,7 +298,8 @@ async function nodeRequest(u, opts, timeoutMs, { transport, agent }) {
 }
 
 /**
- * @typedef {{outcome: 'unsent'|'finished'|'maybe_sent', status: number|null, successful: boolean, at: number}} AttemptResult
+ * @typedef {{outcome: 'unsent'|'finished'|'maybe_sent', status: number|null, successful: boolean, at: number,
+ *   failure?: import('./account-ramp-in.js').Outcome['failure'], episode?: string}} AttemptResult
  */
 
 /**
@@ -318,6 +319,8 @@ export function createAttemptLifecycle(attempt, { signal, prepare, finish }) {
   /** @type {number|null} */
   let status = null;
   let successful = false;
+  /** @type {Pick<AttemptResult, 'failure'|'episode'>} */
+  let classification = {};
   /** @type {Promise<void>|undefined} */
   let finalized;
   return {
@@ -331,12 +334,14 @@ export function createAttemptLifecycle(attempt, { signal, prepare, finish }) {
     response(code) { status = code; },
     /** @param {boolean} success */
     complete(success) { completed = true; successful = success; },
+    /** @param {AttemptResult['failure']} failure @param {string} [episode] */
+    classify(failure, episode) { classification = { failure, episode }; },
     close() {
       if (!finalized) {
         signal?.removeEventListener('abort', abort);
         const outcome = completed ? 'finished' : sent ? 'maybe_sent' : 'unsent';
         controller.abort();
-        finalized = Promise.resolve().then(() => finish?.({ outcome, status, successful, at: Date.now() }));
+        finalized = Promise.resolve().then(() => finish?.({ outcome, status, successful, at: Date.now(), ...classification }));
       }
       return finalized;
     },

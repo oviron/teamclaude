@@ -10,6 +10,20 @@ import { accountRefreshTokenExpiry, loginCommandFor } from './refresh-token-expi
 const ESC = '\x1b[';
 const RESET = `${ESC}0m`;
 
+/** @param {ReturnType<ReturnType<typeof import('./account-ramp-in.js').createRampIn>['status']>} status */
+export function rampInLine(status) {
+  if (!status?.quota || !Array.isArray(status.reasons)) return '';
+  const quota = !status.quota.complete ? 'incomplete' : status.quota.fresh ? 'fresh' : 'stale';
+  const refusal = status.lastRefusal
+    ? [status.lastRefusal.reason, status.lastRefusal.window].filter(Boolean).join(' / ') : null;
+  const reasons = [...new Set([...status.reasons, ...(refusal ? [refusal] : [])])].map(reason => safeLine(reason, 80));
+  const earliest = status.promotion ? new Date(status.promotion.earliestAt) : null;
+  const next = earliest && Number.isFinite(earliest.getTime())
+    ? ` · next ≥ ${earliest.toISOString()} (${status.promotion.successesNeeded} successes needed)` : '';
+  return `Ramp ${status.level ?? '–'} · quota ${quota} · slots ${status.openSlots} (${status.uncertainSlots} uncertain)` +
+    (reasons.length ? ` · ${reasons.join(', ')}` : '') + next;
+}
+
 export function renderStatus(status, { color = process.stdout.isTTY, now = Date.now() } = {}) {
   const paint = colors(color);
   const lines = [];
@@ -70,6 +84,7 @@ export function renderStatus(status, { color = process.stdout.isTTY, now = Date.
 
   for (const account of accounts) {
     lines.push(renderAccountHeader(account, currentAccount, paint, now, adaptiveMode));
+    if (account.rampIn) lines.push(`  ${rampInLine(account.rampIn)}`);
     for (const quotaLine of quotaLines(account, now, paint)) {
       lines.push(`  ${quotaLine}`);
     }

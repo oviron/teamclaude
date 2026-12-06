@@ -16,7 +16,7 @@ import { configIndexFor, managerAccountFor, markAccountRemoved, markAccountAdded
 import { PROVIDERS, providerOf, isSubscriptionAccount, upstreamFor } from './provider.js';
 import { mintAccountId } from './account-id.js';
 import { ACCOUNT_REFUSAL_CODES } from './account-refusal.js';
-import { formatPercent, heldFableResets, heldResetCredits, showSessionRow, showWeeklyRow, unavailableLine } from './status-renderer.js';
+import { formatPercent, heldFableResets, heldResetCredits, showSessionRow, showWeeklyRow, unavailableLine, rampInLine } from './status-renderer.js';
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { statusLabel } from './error-type.js';
 import { resolveMaxUsage, resolveMaxSpendMinor, switchThresholdDiffs, modelLabel, EFFORT_SEP } from './model.js';
@@ -3445,16 +3445,18 @@ export class TUI {
   _rowLines(/** @type {number} */ idx, /** @type {any} */ L, /** @type {Set<number>} */ current) {
     const a = this.am.accounts[idx];
     const row = this._renderRow(idx, L, current);
+    const rampIn = this.am.rampIn?.status(a) ?? (this.remote ? a.rampIn : null);
+    const rows = rampIn ? [row, truncate(`    ${dim(rampInLine(rampIn))}`, L.width)] : [row];
     if (this._unavailable(a) !== 'error') {
       // A known refresh-token expiry gets a line only once it is close (or
       // past): on every row it would double the list for a date weeks away,
       // which `teamclaude status` shows.
       const soon = refreshTokenExpiryWarning(a);
-      return soon ? [row, ...wrapWords(soon, L.width - 4).map(l => `    ${yellow(l)}`)] : [row];
+      return soon ? [...rows, ...wrapWords(soon, L.width - 4).map(l => `    ${yellow(l)}`)] : rows;
     }
     const plain = (/** @type {string} */ s) => s;
     const why = unavailableLine({ ...a, unavailable: 'error', onExtraUsage: this._onExtraUsage(a) }, { dim: plain, yellow: plain, red: plain });
-    return [row, ...wrapWords(why ?? '', L.width - 4).map(l => `    ${yellow(l)}`)];
+    return [...rows, ...wrapWords(why ?? '', L.width - 4).map(l => `    ${yellow(l)}`)];
   }
 
   /** The accounts of each provider present, in the order its rows are drawn. */

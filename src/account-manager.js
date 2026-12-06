@@ -1,3 +1,4 @@
+import { rampInVersions, usesRampIn } from './ramp-in-integration.js';
 import { compileIdentityPolicy } from './account-profile.js';
 import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
@@ -777,6 +778,7 @@ function makeAccount(acct, index, listener = null, policy = undefined) {
     routeVersion: ownRoute && accountRouteVersion(ownRoute, acct.routeVersion),
     identity: managed || policy ? acct.identity : undefined,
     rampIn: managed || policy ? acct.rampIn : undefined,
+    rampInBounds: managed ? acct.rampInBounds : undefined,
     externalAccountId: managed ? acct.externalAccountId : undefined,
     providerBinding: managed ? acct.providerBinding : undefined,
     credentialsVersion: acct.credentialsVersion ?? 0,
@@ -1025,6 +1027,8 @@ export class AccountManager {
     this.listener = listener;
     this.egressPolicy = egressPolicy;
     this.egressGuard = egressGuard;
+    /** @type {ReturnType<typeof import('./ramp-in-integration.js').connectRampIn>|null} */
+    this.rampIn = null;
     this._persistManagedRefresh = persistManagedRefresh;
     validateManagedConfig({ proxy: { egressPolicy }, accounts }, listener);
     this.accounts = accounts.filter(acct => !isPendingLogin(acct)).map((acct, index) => makeAccount(acct, index, listener, egressPolicy));
@@ -7825,6 +7829,7 @@ export class AccountManager {
       const sent = account.refreshToken;
       const heldExpiry = account.refreshTokenExpiresAt;
       const managed = isManagedAccount(account);
+      const rampVersions = this.rampIn && usesRampIn(account) && account.providerBinding ? rampInVersions(account) : null;
       const managedTarget = managed && {
         id: account.id, externalAccountId: account.externalAccountId,
         providerBinding: account.providerBinding, credentialsVersion: account.credentialsVersion,
@@ -7929,6 +7934,11 @@ export class AccountManager {
           console.error(`[TeamClaude] Account "${safeLine(account.name, 64)}": the token endpoint asked to wait (429); no refresh before ${new Date(until).toISOString()}`);
         }
         const isAuthRejection = isRefreshRejection(err);
+        const rampFailure = isAuthRejection ? 'credentials'
+          : isRoutingFailure(err) || err.code === 'TEAMCLAUDE_EGRESS_UNVERIFIED' ? 'route' : null;
+        if (rampFailure && rampVersions && this.rampIn?.isCurrent(account, rampVersions)) {
+          await this.rampIn.invalidate(rampVersions, rampFailure);
+        }
         // A 400/401/403 that keeps the token (a firewall's page, not the token
         // endpoint's refusal) used to end in 'error', so it was asked once. Kept,
         // it would be asked again by every request and every probe that selects
@@ -8468,6 +8478,7 @@ export class AccountManager {
         // `status --json`, and a credential has no business in either.
         routing: describeRouting(a.routing),
         status: a.status,
+        ...(this.rampIn && a.rampIn !== undefined && a.providerBinding && { rampIn: this.rampIn.status(a) }),
         // What put it in 'error' and what brings it back; null in every other state.
         errorReason: a.status === 'error' && a.errorReason ? { ...a.errorReason } : null,
         // The last refresh that worked, in this process (null until one has):

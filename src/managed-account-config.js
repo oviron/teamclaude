@@ -72,7 +72,7 @@ export function encodeManagedAccount(account, diskRow) {
   return rest;
 }
 
-const standFields = ['externalAccountId', 'identity', 'routing', 'routeVersion', 'rampIn'];
+const standFields = ['externalAccountId', 'identity', 'routing', 'routeVersion', 'rampIn', 'rampInBounds'];
 const credentialFields = ['providerBinding', 'accessToken', 'refreshToken', 'expiresAt', 'refreshTokenExpiresAt', 'importFrom', 'longLived', 'credentialsVersion'];
 
 /** @param {Row} to @param {Row} from @param {string[]} fields */

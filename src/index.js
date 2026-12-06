@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { createRampIn } from './account-ramp-in.js';
+import { connectRampIn, validateRampInRows } from './ramp-in-integration.js';
 import { createEgressGuard } from './egress-guard.js';
 import { compileIdentityPolicy } from './account-profile.js';
 import { serverOperationFetch, strictCliRead, strictOrigin, guardAccountRoute } from './account-egress.js';
@@ -6,7 +8,7 @@ import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream, existsSync } from 'node:fs';
 import net from 'node:net';
-import { loadOrCreateConfig, loadConfig, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister, withConfigLock, canonicalConfigPath } from './config.js';
+import { loadOrCreateConfig, loadConfig, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, getStatePath, loadState, createStatePersister, withConfigLock, canonicalConfigPath } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
@@ -420,6 +422,7 @@ async function serverCommand() {
   const config = await loadConfigWithIdsOnDisk();
   const strict = config.proxy?.egressPolicy === 'inference-only';
   if (strict) {
+    validateRampInRows(config.accounts);
     strictOrigin(config.upstream || 'https://api.anthropic.com');
     for (const row of config.accounts) compileIdentityPolicy(row?.identity?.policy);
   }
@@ -506,6 +509,22 @@ async function serverCommand() {
       return tokens;
     });
   const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: config.distributeSessions, expiryRouting: config.expiryRouting, sessionAdvice: config.sessionAdvice, preferSoonestWeeklyReset: config.preferSoonestWeeklyReset, switchOnSessionReset: config.switchOnSessionReset, advisorEligibility: config.advisorEligibility, adaptive, listener: localListener(config), egressPolicy: config.proxy?.egressPolicy, egressGuard, persistManagedRefresh });
+  const rampInError = (/** @type {unknown} */ error) => console.error(`[TeamClaude] rampIn: ${error instanceof Error ? error.message : String(error)}`);
+  const journalPath = strict ? getStatePath() + '.ramp-in.json' : null;
+  const rampIn = journalPath ? connectRampIn({
+    controller: createRampIn({ journalPath }),
+    accounts: () => accountManager.accounts,
+    onError: rampInError,
+  }) : null;
+  if (rampIn) {
+    const initialize = args.includes('--initialize-ramp-in');
+    if (initialize || config.accounts.some(row => isManagedAccount(row) && row.rampIn !== undefined) ||
+        existsSync(journalPath) || existsSync(journalPath + '.initialized')) {
+      await rampIn.restore(initialize).catch(rampInError);
+    }
+    accountManager.rampIn = rampIn;
+  }
+
   // Names the activity log's session column from Claude Code's own on-disk
   // session titles. Built whether or not the TUI runs, so a reload has one
   // object to reconfigure.
@@ -736,11 +755,13 @@ async function serverCommand() {
     validateManagedConfig(diskConfig, localListener(config));
     const upstreamProxy = resolveUpstreamProxy(diskConfig);
     if (strict) {
+      validateRampInRows(diskConfig.accounts);
       for (const row of diskConfig.accounts) compileIdentityPolicy(row?.identity?.policy);
       validateAdaptiveConfig(diskConfig.adaptiveDistribution);
       if (diskConfig.warmupSchedule) resolveWarmupSchedule(diskConfig.warmupSchedule);
     }
-    const { added, removed } = await syncAccountsFromDisk(diskConfig, config, accountManager);
+    const sync = () => syncAccountsFromDisk(diskConfig, config, accountManager);
+    const { added, removed } = await (rampIn ? rampIn.reload(sync) : sync());
     setUpstreamProxy(upstreamProxy);
     rememberManagedSettings();
     // `teamclaude callback login` notifies through a reload, so this is where a
@@ -1083,6 +1104,10 @@ async function serverCommand() {
 
   // Expose reload to the proxy's control endpoint (works with or without TUI).
   hooks.reload = reloadAccounts;
+  if (rampIn) {
+    hooks.prepareInferenceAttempt = rampIn.prepare;
+    hooks.finishInferenceAttempt = rampIn.finish;
+  }
   hooks.saveAccountRouting = saveAccountRouting;
   hooks.persistAccounts = () => atomicConfigUpdate(mergeAccountsOnto).then(accountsSaved);
 
@@ -1381,6 +1406,7 @@ async function serverCommand() {
       // The requests that finished while draining moved quota and usage
       // counters after the save above, and the periodic save is already off.
       await persistQuotaState();
+      await rampIn?.controller.close();
       closeUsageStore(usageStore);
       process.exit(0);
     }
@@ -1390,7 +1416,10 @@ async function serverCommand() {
     // short grace period in case anything still hangs.
     setTimeout(() => process.exit(0), 2000).unref?.();
     server.closeAllConnections?.();
-    server.close(() => process.exit(0));
+    server.close(async () => {
+      await rampIn?.controller.close();
+      process.exit(0);
+    });
   }
   process.on('SIGINT', shutdown);
   process.on('SIGTERM', shutdown);
