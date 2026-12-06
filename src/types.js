@@ -12,3 +12,21 @@
  */
 
 export {};
+
+/**
+ * @typedef {Readonly<{
+ *   id: string,
+ *   scope: string,
+ *   bindingVersion: string|number,
+ *   credentialsVersion: number,
+ *   routeVersion: string,
+ *   policyVersion: string|number,
+ *   endpoint: '/v1/messages'|'/v1/messages/count_tokens',
+ *   url: string,
+ *   bytes: Uint8Array,
+ *   model: string,
+ *   advisor: string|null,
+ *   windows: readonly string[],
+ *   upperBounds: Readonly<Record<string, number>>
+ * }>} Attempt
+ */

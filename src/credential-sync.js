@@ -601,6 +601,7 @@ export class CredentialSync {
       result.rows = this.rows.size;
 
       for (const account of [...this.am.accounts]) {
+        if (account.externalAccountId !== undefined) continue;
         const key = syncKeyFor(account);
         if (!key) continue;
         const row = this._rowFor(account);

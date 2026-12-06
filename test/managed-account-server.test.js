@@ -1,0 +1,132 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { once } from 'node:events';
+import { readFile, rm, writeFile } from 'node:fs/promises';
+import { spawnServer } from '../test-helpers/spawn-server.js';
+import { oauthRouteFetch, requireAccountRoute } from '../src/account-egress.js';
+import { publishManagedAccount, commitManagedCredentials, snapshotManagedTarget } from '../src/managed-account-config.js';
+import { resetUpstreamProxy, setUpstreamProxy, resolveUpstreamProxy } from '../src/upstream-proxy.js';
+
+async function localServer(t, server) {
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  t.after(() => {
+    server.close();
+    server.closeAllConnections();
+  });
+  return server.address().port;
+}
+
+test('direct control-plane calls bypass fleet and environment, never follow redirects, and pinned failures stay pinned', async t => {
+  let originRequests = 0;
+  let proxyRequests = 0;
+  const port = await localServer(t, http.createServer((req, res) => {
+    originRequests++;
+    if (req.url === '/redirect') {
+      res.writeHead(307, { location: '/target' });
+      res.end();
+    } else res.end('origin');
+  }));
+  const rejectingProxy = http.createServer();
+  rejectingProxy.on('connect', (_req, socket) => {
+    proxyRequests++;
+    socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
+  });
+  const proxyPort = await localServer(t, rejectingProxy);
+  const proxyUrl = `http://127.0.0.1:${proxyPort}`;
+  t.after(resetUpstreamProxy);
+
+  for (const resolved of [
+    resolveUpstreamProxy({ upstreamProxy: proxyUrl }, {}),
+    resolveUpstreamProxy({}, { HTTPS_PROXY: proxyUrl }),
+  ]) {
+    setUpstreamProxy(resolved);
+    const route = requireAccountRoute(null, { policy: 'inference-only' });
+    const direct = await oauthRouteFetch(`http://127.0.0.1:${port}/target`, {}, route);
+    assert.equal(await direct.text(), 'origin');
+    await assert.rejects(oauthRouteFetch(`http://127.0.0.1:${port}/redirect`, {}, route), /redirect/);
+  }
+  assert.equal(originRequests, 4);
+  assert.equal(proxyRequests, 0);
+  await assert.rejects(oauthRouteFetch(`http://127.0.0.1:${port}/target`, {}, requireAccountRoute(proxyUrl)));
+  assert.equal(proxyRequests, 1);
+  assert.equal(originRequests, 4);
+  await assert.rejects(oauthRouteFetch(`http://127.0.0.1:${port}/target`, {}, requireAccountRoute(null)));
+  assert.equal(proxyRequests, 2, 'inherit still selects the fleet proxy');
+});
+
+test('a pending-only daemon serves status and 503, reload admits the signed-in row and rejects a mode switch atomically', async t => {
+  const calls = [];
+  const upstreamPort = await localServer(t, http.createServer((req, res) => {
+    calls.push(req.headers.authorization);
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end('{}');
+  }));
+  const server = await spawnServer({
+    signal: t.signal,
+    config: port => {
+      const cfg = {
+        proxy: { port, egressPolicy: 'inference-only', mcp: 'full', apiKey: 'mock-control' },
+        upstream: `http://127.0.0.1:${upstreamPort}`,
+        upstreamProxy: false,
+        switchThreshold: 0.9,
+        accounts: [],
+      };
+      publishManagedAccount(cfg, { externalAccountId: 'published', rampIn: { level: 0 } });
+      return cfg;
+    },
+  });
+  t.after(async () => { await server.stop(); await rm(server.dir, { recursive: true, force: true }); });
+  const local = (path, options) => fetch(`http://127.0.0.1:${server.port}${path}`, options);
+  const status = async () => (await local('/teamclaude/status')).json();
+  const reload = () => local('/teamclaude/reload', { method: 'POST' });
+  const infer = () => local('/v1/messages', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: 'claude-sonnet-4-6', max_tokens: 16, messages: [{ role: 'user', content: 'hello' }] }),
+  });
+
+  const pending = await status();
+  assert.equal(pending.pendingAccounts[0].status, 'pending_login');
+  assert.deepEqual(pending.accounts, []);
+  assert.deepEqual(pending.probe.accounts, []);
+  const refusal = await infer();
+  assert.equal(refusal.status, 503);
+  await refusal.arrayBuffer();
+  assert.deepEqual(calls, []);
+
+  const cfg = JSON.parse(await readFile(server.configPath, 'utf8'));
+  const row = cfg.accounts[0];
+  commitManagedCredentials(cfg, snapshotManagedTarget(cfg, row), { accountUuid: 'mock-account', orgUuid: 'mock-org' }, {
+    accessToken: 'mock-access', expiresAt: 4_000_000_000_000,
+  });
+  await writeFile(server.configPath, JSON.stringify(cfg));
+  const ok = await reload();
+  assert.deepEqual(await ok.json(), { ok: true, added: 1, removed: 0 });
+  assert.equal((await status()).accounts[0].id, row.id);
+  const response = await infer();
+  assert.equal(response.status, 200);
+  await response.arrayBuffer();
+  assert.deepEqual(calls, ['Bearer mock-access']);
+
+  cfg.proxy.egressPolicy = undefined;
+  cfg.switchThreshold = 0.4;
+  row.name = 'rejected-rename';
+  await writeFile(server.configPath, JSON.stringify(cfg));
+  const rejected = await reload();
+  assert.equal(rejected.status, 409);
+  assert.equal((await rejected.json()).code, 'restart_required');
+  const current = await status();
+  assert.equal(current.switchThreshold, 0.9);
+  assert.equal(current.accounts[0].name, 'published');
+
+  cfg.proxy.egressPolicy = 'inference-only';
+  row.routing = `http://127.0.0.1:${server.port}`;
+  await writeFile(server.configPath, JSON.stringify(cfg));
+  const invalid = await reload();
+  assert.equal(invalid.status, 500);
+  await invalid.arrayBuffer();
+  assert.equal((await status()).accounts[0].name, 'published');
+  assert.equal((await status()).switchThreshold, 0.9);
+});

@@ -181,10 +181,12 @@ export function upstreamFetch(url, opts = {}, sx = null, useProxy = false) {
  * @param {Record<string, any>} [opts]
  */
 export function proxyFetch(url, opts = {}) {
-  const { headersTimeoutMs, routing, ...rest } = opts;
+  const { headersTimeoutMs, routing, bypassProxy, fleetProxy, ...rest } = opts;
+  if (bypassProxy) return pooledFetch(url, { ...rest, bypassProxy }, resolveHeadersTimeout(headersTimeoutMs));
   if (routing) return pooledFetch(url, { ...rest, routing }, resolveHeadersTimeout(headersTimeoutMs));
-  if (!proxyForHost(new URL(url).hostname)) return fetch(url, rest);
-  return pooledFetch(url, rest, resolveHeadersTimeout(headersTimeoutMs));
+  const proxy = fleetProxy === undefined ? proxyForHost(new URL(url).hostname) : fleetProxy;
+  if (!proxy) return fetch(url, rest);
+  return pooledFetch(url, { ...rest, fleetProxy: proxy }, resolveHeadersTimeout(headersTimeoutMs));
 }
 
 // Default direct path: HTTP/1.1 over a pooled keep-alive agent, so N concurrent
@@ -203,7 +205,7 @@ function pooledFetch(url, opts, timeoutMs) {
     const agent = routingAgent(opts.routing, { targetHost: u.hostname, targetPort: port, tls: !isHttp, tlsOptions: opts.tlsOptions || {} });
     return nodeRequest(u, opts, timeoutMs, { transport: isHttp ? http : https, agent });
   }
-  const proxy = proxyForHost(u.hostname);
+  const proxy = opts.bypassProxy ? null : opts.fleetProxy ?? proxyForHost(u.hostname);
   if (proxy) {
     const agent = proxyAgent(proxy, { targetHost: u.hostname, targetPort: port, tls: !isHttp, tlsOptions: opts.tlsOptions || {} });
     return nodeRequest(u, opts, timeoutMs, { transport: isHttp ? http : https, agent });

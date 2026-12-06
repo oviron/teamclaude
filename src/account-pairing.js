@@ -1,3 +1,4 @@
+import { isManagedAccount, mirrorManagedCredentials, mirrorManagedFields } from './managed-account-config.js';
 // Pairing between the in-memory config account list and the AccountManager's.
 //
 // The two lists are NOT positionally aligned. resolveAccounts drops every entry
@@ -184,6 +185,9 @@ function claimDiskRows(configAccounts, diskAccounts, removedIds) {
   const claim = (i, matches) => {
     for (const [d, diskAcct] of diskAccounts.entries()) {
       if (taken.has(d) || !matches(diskAcct)) continue;
+      const entry = configAccounts[i];
+      if ((isManagedAccount(entry) || isManagedAccount(diskAcct)) &&
+          (entry.id !== diskAcct.id || entry.externalAccountId !== diskAcct.externalAccountId)) continue;
       taken.add(d);
       rowFor.set(i, d);
       return;
@@ -205,13 +209,32 @@ function claimDiskRows(configAccounts, diskAccounts, removedIds) {
  * The config-to-disk lookup is a different axis from the config-to-manager one,
  * and claimDiskRows is where it is decided: one row per entry, one entry per row.
  */
-export function mergeAccountsForSave(configAccounts, managerAccounts, diskAccounts, removedIds = new Set()) {
+export function mergeAccountsForSave(configAccounts, managerAccounts, diskAccounts, removedIds = new Set(), managedBaseline = new Map()) {
   // loadConfig normalises a missing list, but this is the function that threw
   // on one (#330), so it holds its own contract too: no rows is an empty list.
   if (!Array.isArray(diskAccounts)) diskAccounts = [];
   const rowFor = claimDiskRows(configAccounts, diskAccounts, removedIds);
 
-  const merged = configAccounts.map((a, i) => {
+  const merged = configAccounts.flatMap((a, i) => {
+    const diskAcct = diskAccounts[rowFor.get(i)];
+    if (isManagedAccount(a)) {
+      if (!diskAcct) return []; // A stale local row must not resurrect a removed publication.
+      const base = managedBaseline.get(a.id);
+      const row = { ...diskAcct };
+      for (const field of ['priority', 'disabled', 'cordoned', 'displayOrder']) {
+        if (a[field] === base?.[field]) continue;
+        if (Object.hasOwn(a, field)) row[field] = a[field];
+        else delete row[field];
+      }
+      mirrorManagedFields(row, diskAcct);
+      // A newer credentialsVersion always wins as a group. Even when the
+      // version agrees, ordinary settings saves do not own any of these keys.
+      if ((a.credentialsVersion ?? 0) > (diskAcct.credentialsVersion ?? 0)) throw new Error('Managed credential version regressed on disk');
+      mirrorManagedCredentials(row, diskAcct);
+      if (diskAcct.endsAt != null) row.endsAt = diskAcct.endsAt;
+      else delete row.endsAt;
+      return [row];
+    }
     const am = managerAccountFor(managerAccounts, a);
     const live = am && ownsInlineToken(a) ? {
       ...a,
@@ -219,7 +242,6 @@ export function mergeAccountsForSave(configAccounts, managerAccounts, diskAccoun
       refreshToken: am.refreshToken,
       expiresAt: am.expiresAt,
     } : a;
-    const diskAcct = diskAccounts[rowFor.get(i)];
     const row = diskAcct ? { ...diskAcct, ...live } : live;
     // The spread cannot delete a key, and an import clears the long-lived mark on
     // the running entry only; left on disk, it would stop the account refreshing.

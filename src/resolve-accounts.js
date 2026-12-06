@@ -1,3 +1,4 @@
+import { decodeManagedAccount, isManagedAccount, isPendingLogin } from './managed-account-config.js';
 import { setRefreshTokenExpiry } from './refresh-token-expiry.js';
 import { importCredentials } from './oauth.js';
 import { importCodexCredentials, DEFAULT_CODEX_CREDENTIALS_PATH } from './codex-auth.js';
@@ -18,6 +19,10 @@ import { providerOf } from './provider.js';
 export async function resolveAccounts(config) {
   const accounts = [];
   for (const acct of config.accounts) {
+    if (isManagedAccount(acct)) {
+      if (!isPendingLogin(acct)) accounts.push(decodeManagedAccount(acct));
+      continue;
+    }
     if (acct.type === 'oauth') {
       // A Codex account defaults to the Codex CLI's own credentials file, so
       // `{ "name": "...", "type": "oauth", "provider": "codex" }` is enough to

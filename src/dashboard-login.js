@@ -40,6 +40,7 @@ export class WrongAccountError extends Error {}
  * @typedef {object} PendingLogin
  * @property {string} id
  * @property {string|null} account  the config name of the account this sign-in renews, or null for any
+ * @property {import('./managed-account-config.js').ManagedLoginTarget|null} target
  * @property {AbortController} controller
  * @property {number} expiresAt
  * @property {DashboardLoginFlow|null} flow  null until the sign-in has started
@@ -58,16 +59,17 @@ const EXPIRED = 'that sign-in has expired or was replaced; start again';
 
 /**
  * @param {object} deps
- * @param {(opts: { loopback: false, signal: AbortSignal, timeoutMs: number }) => Promise<DashboardLoginFlow>} deps.startLogin
- * @param {(tokens: Record<string, any>, opts: { account: string|null }) => Promise<{ action: 'added'|'updated', name: string }>} deps.upsert
+ * @param {(opts: { loopback: false, signal: AbortSignal, timeoutMs: number, routing?: import('./account-egress.js').AccountRoute }) => Promise<DashboardLoginFlow>} deps.startLogin
+ * @param {(tokens: Record<string, any>, opts: { account: string|null, target?: import('./managed-account-config.js').ManagedLoginTarget }) => Promise<{ action: 'added'|'updated', name: string }>} deps.upsert
  *   writes the account to the config; must throw, not exit, when it cannot.
  *   With an `account`, it saves onto that entry only, and throws
  *   WrongAccountError for a sign-in that is another account or organization
+ * @param {(account: string, id?: string|null) => Promise<import('./managed-account-config.js').ManagedLoginTarget|null>} [deps.chooseTarget]
  * @param {() => unknown} deps.reload  brings the saved account into the running fleet
  * @param {number} [deps.timeoutMs]  how long a started sign-in waits for its code
  * @param {() => number} [deps.now]
  */
-export function createDashboardLogin({ startLogin, upsert, reload, timeoutMs = PANEL_LOGIN_TIMEOUT_MS, now = Date.now }) {
+export function createDashboardLogin({ startLogin, upsert, reload, chooseTarget = null, timeoutMs = PANEL_LOGIN_TIMEOUT_MS, now = Date.now }) {
   // One at a time: the page has one Add account control, and each pending
   // sign-in is a verifier held in memory for a caller that may never return.
   /** @type {PendingLogin|null} */
@@ -90,7 +92,7 @@ export function createDashboardLogin({ startLogin, upsert, reload, timeoutMs = P
     /** @type {DashboardLoginFlow} */
     let flow;
     try {
-      flow = await startLogin({ loopback: false, signal: entry.controller.signal, timeoutMs });
+      flow = await startLogin({ loopback: false, signal: entry.controller.signal, timeoutMs, ...(entry.target && { routing: entry.target.route }) });
     } catch (err) {
       forget(entry);
       return { flow: null, error: messageOf(err) };
@@ -113,10 +115,10 @@ export function createDashboardLogin({ startLogin, upsert, reload, timeoutMs = P
    * Start a sign-in, ending the one before it. With `account`, the sign-in
    * renews that account and its finish refuses any other identity; the
    * caller has checked that the config holds an account of that name.
-   * @param {{ account?: string|null }} [opts]
+   * @param {{ account?: string|null, targetId?: string|null }} [opts]
    * @returns {Promise<LoginStartResult>}
    */
-  async function start({ account = null } = {}) {
+  async function start({ account = null, targetId = null } = {}) {
     // Aborting is what ends the earlier wait; its own settle handler below
     // would forget it too, but only on a later turn, and the slot is needed now.
     pending?.controller.abort();
@@ -124,6 +126,7 @@ export function createDashboardLogin({ startLogin, upsert, reload, timeoutMs = P
     const entry = {
       id: randomBytes(16).toString('base64url'),
       account,
+      target: null,
       controller: new AbortController(),
       expiresAt: now() + timeoutMs,
       flow: null,
@@ -132,6 +135,15 @@ export function createDashboardLogin({ startLogin, upsert, reload, timeoutMs = P
     // Taken before the await, so a second start arriving meanwhile finds this
     // one to abort instead of leaving two sign-ins waiting.
     pending = entry;
+    if (account && chooseTarget) {
+      try {
+        entry.target = await chooseTarget(account, targetId);
+      } catch (err) {
+        forget(entry);
+        return { ok: false, code: 'failed', error: messageOf(err) };
+      }
+      if (pending !== entry) return { ok: false, code: 'replaced', error: 'a newer sign-in replaced this one' };
+    }
     const begun = await begin(entry);
     if (begun.flow) return { ok: true, id: entry.id, url: begun.flow.url, expiresAt: entry.expiresAt };
     if (begun.error) return { ok: false, code: 'failed', error: `could not start the sign-in: ${begun.error}` };
@@ -167,7 +179,7 @@ export function createDashboardLogin({ startLogin, upsert, reload, timeoutMs = P
     // From here the code is spent, so any failure ends this sign-in, except
     // a sign-in to the wrong account: that one starts again (refuse).
     try {
-      const outcome = await upsert(await entry.flow.tokens, { account: entry.account });
+      const outcome = await upsert(await entry.flow.tokens, { account: entry.account, ...(entry.target && { target: entry.target }) });
       await reload();
       forget(entry);
       return { ok: true, account: outcome.name, action: outcome.action };

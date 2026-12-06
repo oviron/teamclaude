@@ -23,8 +23,9 @@ import { parseEndsAt } from './ends-at.js';
 import { isRefused } from './account-refusal.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
 import { isLongLived } from './long-lived.js';
-import { parseRoutingUrl, describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
-import { isSelfProxy } from './upstream-proxy.js';
+import { describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
+import { requireAccountRoute, validateAccountRoute, accountRouteVersion } from './account-egress.js';
+import { decodeManagedAccount, isManagedAccount, isPendingLogin, validateManagedConfig } from './managed-account-config.js';
 import { envVar } from './brand.js';
 import { accountCredit, cycleBounds, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
 /** @typedef {import('./session-tracker.js').Observation} Observation */
@@ -622,17 +623,13 @@ export function accountAllowsExtraUsage(acct) {
  * @returns {import('./account-routing.js').RoutingProxy|null}
  */
 export function accountRouting(acct, listener = null) {
-  try {
-    const routing = parseRoutingUrl(acct?.routing);
-    if (routing && isSelfProxy(routing, listener)) {
-      console.log(`[TeamClaude] Account "${safeLine(acct?.name, 64)}": ignoring routing — that address is this server (${describeRouting(routing)}), and a request sent through it would loop back here`);
-      return null;
-    }
-    return routing;
-  } catch (/** @type {any} */ err) {
-    console.log(`[TeamClaude] Account "${safeLine(acct?.name, 64)}": ignoring routing — ${safeLine(err?.message || String(err), 200)}`);
-    return null;
+  const { route, error } = validateAccountRoute(acct?.routing, { listener });
+  if (error) {
+    const reason = /** @type {import('./types.js').CodedError} */ (error).code === 'self_routing'
+      ? `that address is this server: ${error.message}` : error.message;
+    console.log(`[TeamClaude] Account "${safeLine(acct?.name, 64)}": ignoring routing — ${safeLine(reason, 200)}`);
   }
+  return route?.kind === 'proxy' ? route.proxy : null;
 }
 
 /**
@@ -687,7 +684,13 @@ export { isLongLived };
 // `listener` is the server's own address, for the self-routing guard in
 // accountRouting; null when the manager was built without a config.
 /** @param {{ host: string, port: number }|null} [listener] */
-function makeAccount(acct, index, listener = null) {
+function makeAccount(acct, index, listener = null, policy = undefined) {
+  const managed = isManagedAccount(acct);
+  if (managed) acct = decodeManagedAccount(acct);
+  const ownRoute = policy || managed
+    ? requireAccountRoute(acct.routing, { listener, policy })
+    : validateAccountRoute(acct.routing, { listener }).route;
+
   // Once, at construction, not on every reload: the flag names money the
   // operator meant to spend, so silently doing nothing would be the one wrong
   // answer.
@@ -760,7 +763,15 @@ function makeAccount(acct, index, listener = null) {
     // token refresh, profile, usage and quota probes — and it outranks both sx
     // and the fleet upstream proxy for this account. Null goes by the fleet
     // path. See account-routing.js.
-    routing: accountRouting(acct, listener),
+    routing: policy || managed ? (ownRoute?.kind === 'proxy' ? ownRoute.proxy : null) : accountRouting(acct, listener),
+    accountRoute: ownRoute,
+    routeRevision: acct.routeVersion ?? 0,
+    routeVersion: ownRoute && accountRouteVersion(ownRoute, acct.routeVersion),
+    identity: managed || policy ? acct.identity : undefined,
+    rampIn: managed || policy ? acct.rampIn : undefined,
+    externalAccountId: managed ? acct.externalAccountId : undefined,
+    providerBinding: managed ? acct.providerBinding : undefined,
+    credentialsVersion: acct.credentialsVersion ?? 0,
     // Prepaid API credit (accounts[].credit, see api-credit.js): the validated
     // setting, admin key included — it is read from here by the credit monitor
     // and never copied into a payload — and what has been learned about it.
@@ -990,8 +1001,10 @@ export class AccountManager {
    * @param {Object} [opts.sessionAdvice]
    * @param {string} [opts.advisorEligibility]  'strict' (default) or 'prefer'
    * @param {{ host: string, port: number }|null} [opts.listener]  this server's own address, so an accounts[].routing that points back at it is refused (see accountRouting)
+   * @param {'inference-only'} [opts.egressPolicy]
+   * @param {(target: import('./managed-account-config.js').ManagedLoginTarget, sent: string, refresh: (opts?: {budgetMs?: number}, route?: import('./account-egress.js').AccountRoute) => Promise<any>) => Promise<any>} [opts.persistManagedRefresh]
    */
-  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, sessionAdvice, preferSoonestWeeklyReset = false, switchOnSessionReset = true, advisorEligibility, listener = null } = {}) {
+  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, sessionAdvice, preferSoonestWeeklyReset = false, switchOnSessionReset = true, advisorEligibility, listener = null, egressPolicy = undefined, persistManagedRefresh = null } = {}) {
     // How long a just-minted token is trusted against a forced refresh.
     this._forcedRefreshFloorMs = forcedRefreshFloorMs;
     // Injectable for tests (mirrors Prober's probeFn); defaults to the real
@@ -1001,7 +1014,10 @@ export class AccountManager {
     this._refreshCoordinator = refreshCoordinator;
     // Kept for accounts added at runtime, which go through the same guard.
     this.listener = listener;
-    this.accounts = accounts.map((acct, index) => makeAccount(acct, index, listener));
+    this.egressPolicy = egressPolicy;
+    this._persistManagedRefresh = persistManagedRefresh;
+    validateManagedConfig({ proxy: { egressPolicy }, accounts }, listener);
+    this.accounts = accounts.filter(acct => !isPendingLogin(acct)).map((acct, index) => makeAccount(acct, index, listener, egressPolicy));
     this.currentIndex = 0;
     /** @type {Record<string, any>|null} */
     this._manualAccount = null;
@@ -2076,12 +2092,19 @@ export class AccountManager {
    * different path, so a cooldown learned on the old one goes with it: the
    * operator who just fixed the URL should not wait out the old one's hold.
    * @param {number} index
-   * @param {import('./account-routing.js').RoutingProxy|null} routing */
-  setRouting(index, routing) {
+   * @param {import('./account-routing.js').RoutingProxy|string|null} routing
+   * @param {number} [revision] */
+  setRouting(index, routing, revision) {
     const account = this.accounts[index];
     if (!account) return;
-    if (routingToUrl(routing) !== routingToUrl(account.routing)) account.routingFailedUntil = null;
-    account.routing = routing;
+    const route = requireAccountRoute(routing, { listener: this.listener, policy: this.egressPolicy });
+    const proxy = route.kind === 'proxy' ? route.proxy : null;
+    const changed = routingToUrl(proxy) !== routingToUrl(account.routing);
+    if (changed) account.routingFailedUntil = null;
+    account.routing = proxy;
+    account.accountRoute = route;
+    account.routeRevision = revision ?? account.routeRevision + Number(changed);
+    account.routeVersion = accountRouteVersion(route, account.routeRevision);
   }
 
   /** Public form for the request path, which re-checks after a token refresh.
@@ -7786,6 +7809,13 @@ export class AccountManager {
       // re-login), or overwriting it with a result minted from the old family.
       const sent = account.refreshToken;
       const heldExpiry = account.refreshTokenExpiresAt;
+      const managed = isManagedAccount(account);
+      const managedTarget = managed && {
+        id: account.id, externalAccountId: account.externalAccountId,
+        providerBinding: account.providerBinding, credentialsVersion: account.credentialsVersion,
+        route: account.accountRoute, routeVersion: account.routeVersion,
+        importFrom: undefined,
+      };
       try {
         // Each provider mints tokens at its own endpoint with its own client
         // id, so the grant is dispatched by provider. Both return the same
@@ -7802,16 +7832,19 @@ export class AccountManager {
         // `minted`: the token endpoint answered this call, so the tokens are
         // known good. A coordinator answer taken from the store is not.
         let minted = false;
-        const refresh = async (/** @type {{ budgetMs?: number }} */ opts = {}) => {
+        const refresh = async (/** @type {{ budgetMs?: number }} */ opts = {},
+          /** @type {import('./account-egress.js').AccountRoute|null} */ route = managedTarget ? managedTarget.route : account.accountRoute) => {
           const tokens = await (providerOf(account) === 'codex'
             ? this._codexRefreshFn(sent, undefined, account.routing || null, opts)
-            : this._refreshFn(sent, undefined, account.routing || null, opts));
+            : this._refreshFn(sent, undefined, managed || this.egressPolicy ? route : account.routing || null, opts));
           minted = true;
           // A rotation of the token held: its date is the earlier of the one
           // held and the one this response stated, never a later one.
           return withFamilyExpiry({ refreshTokenExpiresAt: heldExpiry }, tokens);
         };
-        const newTokens = await this._refreshCoordinator(account, refresh, { force });
+        const newTokens = managed
+          ? await this._persistManagedRefresh?.(managedTarget, sent, refresh)
+          : await this._refreshCoordinator(account, refresh, { force });
         if (newTokens == null) return;
         // A removal (the TUI, remove_account, a reload, a tombstone) can land while
         // the grant is in flight and renumber the fleet, so `accountIndex` may now
@@ -7823,13 +7856,14 @@ export class AccountManager {
           console.log(`[TeamClaude] Discarding refresh result for account "${safeLine(account.name, 64)}" — it was removed while the refresh was in flight`);
           return;
         }
-        if (account.refreshToken !== sent) {
+        if (account.refreshToken !== sent || (managedTarget && account.credentialsVersion !== managedTarget.credentialsVersion)) {
           console.log(`[TeamClaude] Discarding refresh result for account "${safeLine(account.name, 64)}" — its tokens were replaced while the refresh was in flight`);
           return;
         }
         // Before the token changes: a token the coordinator took from the
         // store is not a rotation of ours, and brings its own date or none.
         const refreshTokenExpiresAt = expiryAfterReplacement(account, newTokens);
+        if (managedTarget) account.credentialsVersion = managedTarget.credentialsVersion + 1;
         account.credential = newTokens.accessToken;
         account.refreshToken = newTokens.refreshToken;
         account.expiresAt = newTokens.expiresAt;
@@ -7903,7 +7937,7 @@ export class AccountManager {
           // not whatever the account holds now: the guard compares by value, so
           // a token imported mid-refresh stays untouched and gets its own try.
           account._deadRefreshToken = sent;
-          if (account.refreshToken !== sent) {
+          if (account.refreshToken !== sent || (managedTarget && account.credentialsVersion !== managedTarget.credentialsVersion)) {
             console.log(`[TeamClaude] Account "${safeLine(account.name, 64)}" received new tokens while its old refresh token was being rejected — keeping the new ones`);
             return;
           }
@@ -8050,10 +8084,11 @@ export class AccountManager {
    * known by — with the one given, or with none (expiryAfterReplacement).
    * @param {{ accessToken?: string, refreshToken?: string, expiresAt?: number, refreshTokenExpiresAt?: number|null }} tokens
    */
-  updateAccountTokens(accountIndex, { accessToken, refreshToken, expiresAt, refreshTokenExpiresAt }) {
+  updateAccountTokens(accountIndex, { accessToken, refreshToken, expiresAt, refreshTokenExpiresAt }, { fromDisk = false } = {}) {
     const account = this.accounts[accountIndex];
-    if (!account || account.type !== 'oauth') return;
+    if (!account || account.type !== 'oauth' || (isManagedAccount(account) && !fromDisk)) return;
 
+    if (fromDisk && isManagedAccount(account)) account.refreshToken = refreshToken || null;
     // A long-lived account holds no refresh token, whatever arrives with the
     // access token, and so no date for one either.
     if (account.longLived) { refreshToken = undefined; account.refreshTokenExpiresAt = null; }
@@ -8091,7 +8126,7 @@ export class AccountManager {
     console.log(`[TeamClaude] Updated tokens for account "${safeLine(account.name, 64)}"`);
     // What the account now holds, not what came in: the listener writes these
     // onto the account's config row, and a field left out would blank it there.
-    this._onTokenRefresh?.(accountIndex, setRefreshTokenExpiry({
+    if (!fromDisk) this._onTokenRefresh?.(accountIndex, setRefreshTokenExpiry({
       accessToken: account.credential,
       refreshToken: account.refreshToken,
       expiresAt: account.expiresAt,
@@ -8103,7 +8138,11 @@ export class AccountManager {
    */
   addAccount(acctData) {
     const index = this.accounts.length;
-    this.accounts.push(makeAccount(acctData, index, this.listener));
+    if (isManagedAccount(acctData) || this.egressPolicy) {
+      validateManagedConfig({ proxy: { egressPolicy: this.egressPolicy }, accounts: [acctData] }, this.listener);
+    }
+    if (isPendingLogin(acctData)) return -1;
+    this.accounts.push(makeAccount(acctData, index, this.listener, this.egressPolicy));
     return index;
   }
 
@@ -8371,6 +8410,7 @@ export class AccountManager {
       // and the pool's outages, at the measured load and a busier one.
       fleetTimeline: this.fleetTimelineStatus(),
       accounts: this.accounts.map(a => ({
+        ...(isManagedAccount(a) && { id: a.id, managed: true }),
         name: a.name,
         type: a.type,
         provider: providerOf(a),

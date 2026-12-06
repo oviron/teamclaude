@@ -1,0 +1,128 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdtemp, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { publishManagedAccount } from '../src/managed-account-config.js';
+
+const cli = fileURLToPath(new URL('../src/index.js', import.meta.url));
+const preload = fileURLToPath(new URL('../test-helpers/token-endpoint.js', import.meta.url));
+const binding = { accountUuid: 'mock-account', orgUuid: 'mock-org' };
+const future = 4_000_000_000_000;
+
+async function cliFixture(t) {
+  const dir = await mkdtemp(join(tmpdir(), 'tc-managed-cli-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const path = join(dir, 'config.json');
+  const source = join(dir, 'credentials.json');
+  const config = { proxy: {}, upstreamProxy: false, accounts: [] };
+  const entry = publishManagedAccount(config, { externalAccountId: 'published' });
+  entry.importFrom = source;
+  await writeFile(path, JSON.stringify(config));
+  await writeFile(source, JSON.stringify({ claudeAiOauth: { accessToken: 'import-access', refreshToken: 'import-refresh', expiresAt: future } }));
+  const read = async () => JSON.parse(await readFile(path, 'utf8'));
+
+  async function run(args, { profile = binding, tokens = binding, code, beforeCode } = {}) {
+    const child = spawn(process.execPath, ['--import', preload, cli, ...args], {
+      env: {
+        ...process.env,
+        TEAMCLAUDE_CONFIG: path,
+        TEAMCLAUDE_TEST_TOKEN_RESPONSE: JSON.stringify({ access_token: 'login-access', refresh_token: 'login-refresh', expires_in: 3600, account: { uuid: tokens.accountUuid }, organization: { uuid: tokens.orgUuid } }),
+        TEAMCLAUDE_TEST_PROFILE_RESPONSE: JSON.stringify({ account: { uuid: profile.accountUuid, email: 'different-name@example.test' }, organization: { uuid: profile.orgUuid } }),
+      },
+      stdio: ['pipe', 'pipe', 'pipe'],
+      signal: t.signal,
+    });
+    let stdout = '';
+    let stderr = '';
+    child.stdout.setEncoding('utf8');
+    child.stderr.setEncoding('utf8');
+    const output = once(child, 'close');
+    let ready;
+    const url = new Promise(resolve => { ready = resolve; });
+    child.stdout.on('data', chunk => {
+      stdout += chunk;
+      if (/https:\/\/[^\n]+\n/.test(stdout)) ready();
+    });
+    child.stderr.on('data', chunk => { stderr += chunk; });
+    try {
+      if (code) {
+        const result = await Promise.race([url, output]);
+        if (result === undefined) {
+          await beforeCode?.();
+          child.stdin.end(`${code}\n`);
+        }
+      } else child.stdin.end();
+      const [status] = await output;
+      return { status, stdout, stderr };
+    } finally {
+      if (child.exitCode === null && child.signalCode === null) child.kill();
+    }
+  }
+  return { path, source, entry, read, run };
+}
+
+test('named CLI import consumes the configured file once and keeps the selected name and ID', async t => {
+  const { entry, path, source, read, run } = await cliFixture(t);
+  const out = await run(['import', '--name', entry.name]);
+  assert.equal(out.status, 0, out.stderr);
+  const { accounts } = await read();
+  assert.equal(accounts.length, 1);
+  assert.equal(accounts[0].id, entry.id);
+  assert.equal(accounts[0].name, entry.name);
+  assert.equal(accounts[0].accountUuid, entry.externalAccountId);
+  assert.equal(accounts[0].accessToken, 'import-access');
+  assert.equal(accounts[0].credentialsVersion, 1);
+  assert.deepEqual(accounts[0].providerBinding, binding);
+  assert.equal(Object.hasOwn(accounts[0], 'importFrom'), false);
+  assert.equal((await stat(path)).mode & 0o777, 0o600);
+  await writeFile(source, JSON.stringify({ accessToken: 'replacement' }));
+  assert.equal((await read()).accounts[0].accessToken, 'import-access');
+  const wrong = await run(['import', '--name', entry.name, '--from', source], { profile: { ...binding, orgUuid: 'wrong-org' } });
+  assert.equal(wrong.status, 1);
+  assert.match(wrong.stderr, /does not match/);
+  assert.deepEqual((await read()).accounts, accounts);
+});
+
+test('named CLI login holds its selected ID across rename and refuses a route change during OAuth', async t => {
+  const { entry, path, read, run } = await cliFixture(t);
+  const first = await run(['login', '--token', '--name', entry.name], {
+    code: 'mock-code',
+    beforeCode: async () => {
+      const disk = await read();
+      disk.accounts[0].name = 'renamed-during-login';
+      await writeFile(path, JSON.stringify(disk));
+    },
+  });
+  assert.equal(first.status, 0, first.stderr);
+  const saved = await read();
+  assert.equal(saved.accounts[0].name, 'renamed-during-login');
+  assert.equal(saved.accounts[0].id, entry.id);
+  assert.equal(saved.accounts[0].accessToken, 'login-access');
+  assert.equal(saved.accounts[0].credentialsVersion, 1);
+  const second = await run(['login', '--token', '--name', 'renamed-during-login'], {
+    code: 'mock-code',
+    beforeCode: async () => {
+      saved.accounts[0].routing = 'http://localhost:59321';
+      await writeFile(path, JSON.stringify(saved));
+    },
+  });
+  assert.equal(second.status, 1, second.stderr);
+  assert.match(second.stderr, /target changed/);
+  assert.deepEqual(await read(), saved);
+});
+
+test('an ambiguous managed name is refused before reading an import file', async t => {
+  const { entry, path, read, run } = await cliFixture(t);
+  const disk = await read();
+  publishManagedAccount(disk, { externalAccountId: 'another', name: entry.name });
+  await writeFile(path, JSON.stringify(disk));
+  const result = await run(['import', '--name', entry.name, '--from', '/invalid-input']);
+  assert.equal(result.status, 1);
+  assert.match(result.stderr, /target is ambiguous/);
+  assert.doesNotMatch(result.stderr, /invalid-input/);
+  assert.deepEqual(await read(), disk);
+});

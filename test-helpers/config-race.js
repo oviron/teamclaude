@@ -22,7 +22,7 @@ const configPath = process.env.TEAMCLAUDE_CONFIG;
 const racePath = process.env.TEAMCLAUDE_TEST_RACE_WITH;
 
 if (configPath && racePath) {
-  const lockPath = `${configPath}.lock`;
+  const lockPath = `${fs.realpathSync(configPath)}.lock`;
   const openSync = fs.openSync;
   let staged = false;
   fs.openSync = /** @type {typeof fs.openSync} */ (function (path, ...rest) {

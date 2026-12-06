@@ -1,3 +1,4 @@
+import { isManagedAccount, isPendingLogin } from './managed-account-config.js';
 import http from 'node:http';
 import https from 'node:https';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
@@ -1144,6 +1145,11 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
           // The reason belongs in the log, not the reply: a reload failure
           // names config paths and account details, and this endpoint is
           // reachable by anyone holding a client key.
+          if (err.code === 'restart_required') {
+            res.writeHead(409, { 'Content-Type': 'application/json' });
+            res.end(JSON.stringify({ ok: false, code: err.code, error: 'Changing proxy.egressPolicy requires a restart' }));
+            return;
+          }
           console.error('[TeamClaude] Reload failed:', err.message);
           res.writeHead(500, { 'Content-Type': 'application/json' });
           res.end(JSON.stringify({ ok: false, error: 'reload failed; see the proxy log' }));
@@ -1373,13 +1379,22 @@ export function createProxyServer(accountManager, config, hooks = {}, sx = null,
         }
         if (req.url === '/teamclaude/login/start') {
           const name = body?.account;
+          let targetId = null;
           if (name != null) {
             if (typeof name !== 'string' || !name) { reply(400, { ok: false, error: '"account" must be an account name' }); return; }
-            const named = (accountManager.accounts || []).find((/** @type {Record<string, any>} */ a) => a.name === name);
+            const namedAccounts = [...(accountManager.accounts || []), ...(config.accounts || []).filter(isPendingLogin)]
+              .filter(a => a.name === name);
+            const requestedId = body?.targetId;
+            if (requestedId == null && namedAccounts.length > 1 && namedAccounts.some(isManagedAccount)) {
+              reply(409, { ok: false, error: 'the managed login target is ambiguous' });
+              return;
+            }
+            const named = requestedId == null ? namedAccounts[0] : namedAccounts.find(a => isManagedAccount(a) && a.id === requestedId);
+            if (isManagedAccount(named)) targetId = named.id;
             if (!named) { reply(404, { ok: false, error: `no such account "${safeLine(name, 64)}"` }); return; }
             if (named.type !== 'oauth' || providerOf(named) !== DEFAULT_PROVIDER) { reply(400, { ok: false, error: `"${safeLine(name, 64)}" is not a Claude subscription account` }); return; }
           }
-          const started = await login.start({ account: name ?? null });
+          const started = await login.start({ account: name ?? null, ...(targetId && { targetId }) });
           // 409 for a start that a newer start overtook; anything else is the
           // sign-in failing to start at all.
           if (started.ok === false) { reply(started.code === 'replaced' ? 409 : 500, { ok: false, error: started.error }); return; }
@@ -2462,6 +2477,13 @@ export function createProxyRequestListener({ accountManager, upstream, logDir = 
             details: { error_code: 'draining' },
           },
         }));
+        return;
+      }
+      if (accountManager.accounts?.length === 0 && req.method === 'POST'
+          && /^(?:\/tc-acct\/[^/]+)?\/v1\/messages(?:\/count_tokens)?(?:\?|$)/.test(req.url || '')
+          && config.accounts?.some(isPendingLogin)) {
+        res.writeHead(503, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ type: 'error', error: { type: 'overloaded_error', message: 'No signed-in accounts are available' } }));
         return;
       }
       leaveDrain = drainState.enter();

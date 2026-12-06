@@ -1,3 +1,5 @@
+import { requireAccountRoute } from './account-egress.js';
+import { isManagedAccount, isPendingLogin } from './managed-account-config.js';
 import { distributionMode } from './account-manager.js';
 import { configIndexFor, markAccountRemoved } from './account-pairing.js';
 import { atomicConfigUpdate } from './config.js';
@@ -22,8 +24,8 @@ import { WEEKLY_BUCKET_KEYS } from './model.js';
 import { sanitizeText } from './safe-text.js';
 import { currentVersion } from './updater.js';
 import { upstreamPoolStatus } from './upstream-fetch.js';
-import { parseRoutingUrl, routingToUrl, describeRouting, maskRoutingUrl } from './account-routing.js';
-import { isSelfProxy, localListener } from './upstream-proxy.js';
+import { routingToUrl, describeRouting, maskRoutingUrl } from './account-routing.js';
+import { localListener } from './upstream-proxy.js';
 
 /**
  * The management tools served at /teamclaude/mcp, and the `proxy.mcp` gate in
@@ -344,22 +346,19 @@ const WRITE_TOOLS = [
     write: true,
     // The URL carries the proxy password, and the write log is not a place for it.
     auditArgs: args => ({ ...args, routing: maskRoutingUrl(args.routing) }),
-    run: (args, ctx) => {
-      /** @type {import('./account-routing.js').RoutingProxy|null} */
-      let routing = null;
-      if (!/^\s*(|none|off|-)$/i.test(String(args.routing ?? ''))) {
-        try {
-          routing = parseRoutingUrl(String(args.routing));
-        } catch (/** @type {any} */ err) {
-          throw new ToolFailure(err?.message || String(err));
-        }
-        // This server's own listener: a request tunnelled through it would
-        // come straight back in (the MITM listener intercepts the upstream
-        // host). The server drops such a routing on load anyway, so saving it
-        // would only store a value it then ignores.
-        if (isSelfProxy(routing, localListener(ctx.config))) {
-          throw new ToolFailure(`${describeRouting(routing)} is this server's own address; routing an account through it would loop back into this proxy`);
-        }
+    run: async (args, ctx) => {
+      let route;
+      try {
+        route = requireAccountRoute(args.routing, { listener: localListener(ctx.config), policy: ctx.config.proxy?.egressPolicy });
+      } catch (/** @type {any} */ err) {
+        throw new ToolFailure(err.message);
+      }
+      const routing = route.kind === 'proxy' ? route.proxy : null;
+      const candidates = matchAccounts([...ctx.accountManager.accounts, ...(ctx.config.accounts || []).filter(isPendingLogin)], args.account, args.org);
+      if (candidates.length === 1 && ctx.hooks.saveAccountRouting && (ctx.config.proxy?.egressPolicy || isManagedAccount(candidates[0]))) {
+        const account = candidates[0];
+        await ctx.hooks.saveAccountRouting(account.id, routingToUrl(routing));
+        return { account: account.name, persisted: true, routing: describeRouting(routing) };
       }
       return changeAccount(ctx, args, (index, entry) => {
         ctx.accountManager.setRouting(index, routing);

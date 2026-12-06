@@ -1,3 +1,4 @@
+import { decodeManagedAccount, isManagedAccount, isPendingLogin, mirrorManagedFields, mirrorManagedCredentials, validateManagedConfig } from './managed-account-config.js';
 import { importCredentials } from './oauth.js';
 import { sameIdentity } from './identity.js';
 import { safeLine } from './safe-text.js';
@@ -62,7 +63,22 @@ function mirrorRowOntoEntry(cfgAcct, diskAcct) {
  * @param {import('./account-manager.js').AccountManager} accountManager
  */
 export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager) {
+  validateManagedConfig(diskConfig, localListener(memConfig));
   let added = 0;
+  /** @param {Record<string, any>} a @param {Record<string, any>} b */
+  const matches = (a, b) => isManagedAccount(a) || isManagedAccount(b)
+    ? a?.id === b?.id && a?.externalAccountId === b?.externalAccountId
+    : sameIdentity(a, b);
+  const imports = diskConfig.accounts.filter(row => row?.type === 'oauth' && row.importFrom && !isManagedAccount(row) &&
+    accountManager.accounts.some(account => matches(account, row)));
+  const importedCredentials = imports.length ? new Map(await Promise.all(imports.map(async row => {
+    try {
+      return [row, await importCredentials(row.importFrom)];
+    } catch (/** @type {any} */ err) {
+      console.error(`[TeamClaude] Re-import failed for "${safeLine(row.name, 64)}": ${err.message}`);
+      return [row, null];
+    }
+  }))) : new Map();
   // Greedy 1:1 pairing of disk entries to in-memory accounts, account+org aware.
   // Each disk entry claims at most one unclaimed manager account, so multiple
   // same-person/different-org entries pair correctly instead of all matching the
@@ -70,7 +86,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
   const claimed = new Set();
   const claim = (/** @type {Record<string, any>} */ diskAcct) => {
     for (let i = 0; i < accountManager.accounts.length; i++) {
-      if (!claimed.has(i) && sameIdentity(accountManager.accounts[i], diskAcct)) {
+      if (!claimed.has(i) && matches(accountManager.accounts[i], diskAcct)) {
         claimed.add(i);
         return i;
       }
@@ -86,7 +102,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
   const cfgClaimed = new Set();
   const claimConfig = (/** @type {Record<string, any>} */ diskAcct) => {
     for (let i = 0; i < memConfig.accounts.length; i++) {
-      if (!cfgClaimed.has(i) && sameIdentity(memConfig.accounts[i], diskAcct)) {
+      if (!cfgClaimed.has(i) && matches(memConfig.accounts[i], diskAcct)) {
         cfgClaimed.add(i);
         return memConfig.accounts[i];
       }
@@ -101,12 +117,19 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
   // (cleared once the save lands), so a row naming one is the removal itself,
   // not a new account (#422).
   const removed = removedAccountIds(memConfig);
-  for (const diskAcct of diskConfig.accounts) {
-    if (diskAcct?.id && removed.has(diskAcct.id)) continue;
-    const mgrIdx = claim(diskAcct);
+  for (const diskRow of diskConfig.accounts) {
+    if (diskRow?.id && removed.has(diskRow.id)) continue;
+    const managed = isManagedAccount(diskRow);
+    const diskAcct = managed ? decodeManagedAccount(diskRow) : diskRow;
+    const pending = isPendingLogin(diskRow);
+    const mgrIdx = pending ? -1 : claim(diskAcct);
     // Claimed once per disk entry and reused below. Calling claimConfig twice
     // for one entry would consume two different config rows.
     const cfgAcct = claimConfig(diskAcct);
+    if (managed && cfgAcct) {
+      mirrorManagedFields(cfgAcct, diskRow);
+      if ((cfgAcct.credentialsVersion ?? 0) <= (diskRow.credentialsVersion ?? 0)) mirrorManagedCredentials(cfgAcct, diskRow);
+    }
 
     if (mgrIdx < 0) {
       // No manager account — which is NOT the same as "not yet known".
@@ -127,7 +150,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
         // exist. ensureAccountIds runs between the two: a hand-copied section
         // arrives holding an id this list already uses, and re-minting it before
         // the account is built keeps the pair correct.
-        memConfig.accounts.push(diskAcct);
+        memConfig.accounts.push(diskRow);
         ensureAccountIds(memConfig.accounts);
         cfgClaimed.add(memConfig.accounts.length - 1);
       } else {
@@ -143,9 +166,11 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
         // account's, whose name and settings would then land on this entry.
         if (cfgAcct.id === diskAcct.id) {
           if (diskAcct.name) cfgAcct.name = diskAcct.name;
-          mirrorRowOntoEntry(cfgAcct, diskAcct);
+          mirrorRowOntoEntry(cfgAcct, diskRow);
+          if (managed) mirrorManagedFields(cfgAcct, diskRow);
         }
       }
+      if (pending) continue;
       accountManager.addAccount(diskAcct);
       claimed.add(accountManager.accounts.length - 1);
       added++;
@@ -231,7 +256,13 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // URL is refused and reported here as it would be at startup, and so is
     // one that points back at this server's own listener (memConfig's port is
     // the one the server is bound to; a port edit on disk needs a restart).
-    accountManager.setRouting(mgr.index, accountRouting(diskAcct, localListener(memConfig)));
+    accountManager.setRouting(mgr.index, managed || memConfig.proxy?.egressPolicy
+      ? diskAcct.routing
+      : accountRouting(diskAcct, localListener(memConfig)), diskAcct.routeVersion ?? 0);
+    if (managed || memConfig.proxy?.egressPolicy) {
+      mgr.identity = diskRow.identity;
+      mgr.rampIn = diskRow.rampIn;
+    }
     // Same for the prepaid-credit setting (api-credit.js), through the
     // constructor's own validation: an amount or a renewal day corrected on
     // disk shows on the next status read, and a replaced admin key is read at
@@ -263,24 +294,40 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     // missing from this sync until #374: an edit waited for a restart.
     mgr.stripRequestFields = diskAcct.stripRequestFields || null;
     mgr.messageThreads = diskAcct.messageThreads === true;
-    if (cfgAcct) mirrorRowOntoEntry(cfgAcct, diskAcct);
+    if (cfgAcct) {
+      mirrorRowOntoEntry(cfgAcct, diskRow);
+      if (managed) mirrorManagedFields(cfgAcct, diskRow);
+    }
     // Pick up enable/disable toggles; re-enabling clears a stuck error state.
     const wantDisabled = !!diskAcct.disabled;
     if (mgr.disabled !== wantDisabled) accountManager.setDisabled(mgr.index, wantDisabled);
+
+    if (managed) {
+      // Re-login may issue a shorter lifetime than the preceding credential.
+      // Its version, rather than the expiry, determines which snapshot wins.
+      const version = diskRow.credentialsVersion ?? 0;
+      if (version < mgr.credentialsVersion) continue;
+      const bindingChanged = mgr.accountUuid !== diskAcct.accountUuid || mgr.orgUuid !== diskAcct.orgUuid;
+      if (mgr.credentialsVersion !== version || bindingChanged || mgr.credential !== diskAcct.accessToken ||
+          (mgr.refreshToken || null) !== (diskAcct.refreshToken || null) || mgr.expiresAt !== diskAcct.expiresAt) {
+        mgr.providerBinding = diskRow.providerBinding;
+        mgr.accountUuid = diskAcct.accountUuid;
+        mgr.orgUuid = diskAcct.orgUuid;
+        mgr.credentialsVersion = version;
+        mgr.longLived = isLongLived(diskRow);
+        mgr.refreshTokenExpiresAt = null;
+        accountManager.updateAccountTokens(mgrIdx, diskAcct, { fromDisk: true });
+        accountManager.clearCredentialRejected(mgrIdx);
+        accountManager.clearBillingRejected(mgrIdx);
+      }
+      continue;
+    }
 
     // Existing account — resolve fresh credentials from disk
     /** @type {{ accessToken?: string, refreshToken?: string, expiresAt?: number, refreshTokenExpiresAt?: number, apiKey?: string }|null} */
     let freshCred = null;
     if (diskAcct.type === 'oauth' && diskAcct.importFrom) {
-      try {
-        const creds = await importCredentials(diskAcct.importFrom);
-        // The refresh token's own expiry rides with the token it describes, here
-        // and below: a newer sign-in on disk brings its date (or none), and a
-        // staler copy never gets as far as updateAccountTokens.
-        freshCred = { accessToken: creds.accessToken, refreshToken: creds.refreshToken, expiresAt: creds.expiresAt, refreshTokenExpiresAt: creds.refreshTokenExpiresAt };
-      } catch (/** @type {any} */ err) {
-        console.error(`[TeamClaude] Re-import failed for "${safeLine(diskAcct.name, 64)}": ${err.message}`);
-      }
+      freshCred = importedCredentials.get(diskRow) || null;
     } else if (diskAcct.type === 'oauth' && diskAcct.accessToken) {
       freshCred = { accessToken: diskAcct.accessToken, refreshToken: diskAcct.refreshToken, expiresAt: diskAcct.expiresAt, refreshTokenExpiresAt: diskAcct.refreshTokenExpiresAt };
     } else if (diskAcct.type === 'apikey' && diskAcct.apiKey) {
@@ -343,8 +390,10 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     const cfgIdx = configIndexFor(memConfig.accounts, accountManager.accounts, i);
     console.log(`[TeamClaude] Removed account "${safeLine(gone.name, 64)}": its config entry is gone from disk`);
     accountManager.removeAccount(i);
-    if (cfgIdx >= 0) memConfig.accounts.splice(cfgIdx, 1);
+    if (cfgIdx >= 0 && !isManagedAccount(gone)) memConfig.accounts.splice(cfgIdx, 1);
     dropped++;
   }
+  memConfig.accounts = memConfig.accounts.filter(a => !isManagedAccount(a) ||
+    diskConfig.accounts.some(d => matches(a, d)) || pendingAdds.has(a.id));
   return { added, removed: dropped };
 }

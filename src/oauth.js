@@ -4,6 +4,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import http from 'node:http';
+import { oauthRouteFetch } from './account-egress.js';
 import { proxyFetch } from './upstream-fetch.js';
 import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
@@ -290,7 +291,7 @@ export function isRefreshRejection(err) {
  * longer.
  * @param {string} refreshToken
  * @param {string} [endpoint]
- * @param {import('./account-routing.js').RoutingProxy|null} [routing]
+ * @param {import('./account-egress.js').OAuthRoute} [routing]
  * @param {{ budgetMs?: number }} [opts]
  */
 export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_ENDPOINT, routing = null, { budgetMs = Infinity } = {}) {
@@ -312,7 +313,7 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
       const left = deadline - Date.now();
       if (left <= 0) throw new Error('Token refresh ran out of time');
 
-      const res = await proxyFetch(endpoint, {
+      const res = await oauthRouteFetch(endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -325,8 +326,7 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
           client_id: DEFAULT_CLIENT_ID,
         }),
         signal: AbortSignal.timeout(Math.min(timeoutMs, left)),
-        routing,
-      });
+      }, routing);
 
       if (!res.ok) {
         if (res.status >= 500 && attempt < maxRetries) {
@@ -334,7 +334,7 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
           continue;
         }
         const text = await res.text();
-        const err = /** @type {CodedError} */ (new Error(`Token refresh failed (${res.status}): ${text}`));
+        const err = /** @type {CodedError} */ (new Error(routing && 'kind' in routing ? `Token refresh failed (${res.status})` : `Token refresh failed (${res.status}): ${text}`));
         // Surface the HTTP status so callers can distinguish a genuine auth
         // rejection (the refresh token is dead — re-login needed) from a
         // transient server error, with `grantRefused` below (see
@@ -357,7 +357,9 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
         throw err;
       }
 
-      return tokenPairFromResponse(await res.json(), { previousRefreshToken: refreshToken });
+      const data = await res.json();
+      const tokens = tokenPairFromResponse(data, { previousRefreshToken: refreshToken });
+      return routing && 'kind' in routing ? { ...tokens, issuedTo: tokenResponseIdentity(data, true) } : tokens;
     } catch (err) {
       const isNetworkError = err instanceof Error &&
         (err.name === 'TimeoutError' || err.name === 'AbortError' ||
@@ -477,14 +479,14 @@ export function normalizeProfile(data) {
  * Returns { email, name, orgName, orgType, ... } on success,
  * or { error: 'reason' } on failure.
  * @param {string} accessToken
- * @param {import('./account-routing.js').RoutingProxy|null} [routing] - the account's own egress proxy
+ * @param {import('./account-egress.js').OAuthRoute} [routing] - the account's own egress proxy
+ * @returns {Promise<Record<string, any>>}
  */
 export async function fetchProfile(accessToken, routing = null) {
   try {
-    const res = await proxyFetch(PROFILE_URL, {
+    const res = await oauthRouteFetch(PROFILE_URL, {
       headers: { 'Authorization': `Bearer ${accessToken}` },
-      routing,
-    });
+    }, routing);
     if (!res.ok) {
       let detail = '';
       try {
@@ -503,7 +505,7 @@ export async function fetchProfile(accessToken, routing = null) {
     const data = await res.json();
     return normalizeProfile(data);
   } catch (err) {
-    return { error: err.message || String(err), status: null };
+    return { error: err.message || String(err), status: null, ...(err.code === 'TEAMCLAUDE_OAUTH_REDIRECT' && { code: err.code }) };
   }
 }
 
@@ -536,7 +538,7 @@ export async function fetchProfile(accessToken, routing = null) {
  * policy, and a new token would meet the same answer.
  *
  * @param {Record<string, any>} creds - { accessToken, refreshToken?, expiresAt?, ... }
- * @param {import('./account-routing.js').RoutingProxy|null} [routing] - the
+ * @param {import('./account-egress.js').OAuthRoute} [routing] - the
  * account's own egress proxy; every call here (the profile, and the refresh it
  * may need first) is that account's traffic. Null goes by the fleet path.
  * @param {{ renew?: (creds: Record<string, any>) => Promise<{ accessToken: string, refreshToken: string, expiresAt: number, refreshTokenExpiresAt?: number|null }> }} [opts]
@@ -952,12 +954,12 @@ const LONG_LIVED_EXPIRES_IN = 365 * 24 * 3600;
  * @param {any} data  the parsed response body
  * @returns {{ accountUuid?: string, orgUuid?: string, orgName?: string }}
  */
-function tokenResponseIdentity(data) {
+function tokenResponseIdentity(data, partial = false) {
   const accountUuid = data?.account?.uuid;
   const orgUuid = data?.organization?.uuid;
-  if (typeof accountUuid !== 'string' || !accountUuid || typeof orgUuid !== 'string' || !orgUuid) return {};
-  const orgName = data.organization.name;
-  return { accountUuid, orgUuid, ...(typeof orgName === 'string' && orgName && { orgName }) };
+  if (!partial && (typeof accountUuid !== 'string' || !accountUuid || typeof orgUuid !== 'string' || !orgUuid)) return {};
+  const orgName = data?.organization?.name;
+  return { ...(typeof accountUuid === 'string' && accountUuid && { accountUuid }), ...(typeof orgUuid === 'string' && orgUuid && { orgUuid }), ...(typeof orgName === 'string' && orgName && { orgName }) };
 }
 
 /**
@@ -974,12 +976,12 @@ function tokenResponseIdentity(data) {
  * @param {string} codeVerifier
  * @param {string} redirectUri
  * @param {string} [tokenEndpoint]
- * @param {import('./account-routing.js').RoutingProxy|null} [routing]
+ * @param {import('./account-egress.js').OAuthRoute} [routing]
  * @param {number} [expiresIn]
  */
 async function exchangeCodeForTokens(code, state, codeVerifier, redirectUri, tokenEndpoint = DEFAULT_TOKEN_ENDPOINT, routing = null, expiresIn = undefined) {
   const requestedAt = Date.now();
-  const tokenRes = await proxyFetch(tokenEndpoint, {
+  const tokenRes = await oauthRouteFetch(tokenEndpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -991,12 +993,11 @@ async function exchangeCodeForTokens(code, state, codeVerifier, redirectUri, tok
       code_verifier: codeVerifier,
       ...(expiresIn !== undefined && { expires_in: expiresIn }),
     }),
-    routing,
-  });
+  }, routing);
 
   if (!tokenRes.ok) {
     const text = await tokenRes.text();
-    throw new Error(`Token exchange failed (${tokenRes.status}): ${text}`);
+    throw new Error(routing && 'kind' in routing ? `Token exchange failed (${tokenRes.status})` : `Token exchange failed (${tokenRes.status}): ${text}`);
   }
 
   const data = await tokenRes.json();
@@ -1013,7 +1014,7 @@ async function exchangeCodeForTokens(code, state, codeVerifier, redirectUri, tok
   // whose response states a lifetime keeps what it states, which is no date
   // when that could not be believed.
   const dated = statesRefreshTokenExpiry(data) ? tokens : signInRefreshTokenExpiry(tokens);
-  return { ...dated, issuedTo: tokenResponseIdentity(data) };
+  return { ...dated, issuedTo: tokenResponseIdentity(data, routing && 'kind' in routing) };
 }
 
 /**
@@ -1140,7 +1141,7 @@ function isLoopbackAddress(text, port) {
  *
  * @param {object} [opts]
  * @param {boolean} [opts.loopback]  also listen on loopback, and return the URL for a local browser
- * @param {import('./account-routing.js').RoutingProxy | null} [opts.routing]  the about-to-be-added account's own egress proxy
+ * @param {import('./account-egress.js').OAuthRoute} [opts.routing]  the about-to-be-added account's own egress proxy
  * @param {AbortSignal | null} [opts.signal]  cancels the wait and closes the listener
  * @param {number} [opts.timeoutMs]  0 waits for ever
  * @param {typeof exchangeCodeForTokens} [opts.exchange]  injectable so tests need no token endpoint
@@ -1209,7 +1210,7 @@ export async function startOAuthLogin({ loopback = true, routing = null, signal 
  * used. Without a terminal there is nowhere to paste, so the fallback printed
  * is the loopback URL itself, as before.
  *
- * @param {{ routing?: import('./account-routing.js').RoutingProxy | null, input?: NodeJS.ReadStream }} [opts]
+ * @param {{ routing?: import('./account-egress.js').OAuthRoute, input?: NodeJS.ReadStream }} [opts]
  *   `routing` is the about-to-be-added account's own egress proxy (login --routing).
  */
 export async function loginOAuth({ routing = null, input = process.stdin } = {}) {
@@ -1244,7 +1245,7 @@ export async function loginOAuth({ routing = null, input = process.stdin } = {})
  * holds nothing open. A paste that cannot be used is asked for again; the end
  * of input ends the login.
  *
- * @param {{ routing?: import('./account-routing.js').RoutingProxy | null, input?: NodeJS.ReadStream, longLived?: boolean, tokenEndpoint?: string }} [opts]
+ * @param {{ routing?: import('./account-egress.js').OAuthRoute, input?: NodeJS.ReadStream, longLived?: boolean, tokenEndpoint?: string }} [opts]
  *   `longLived`: see startOAuthLogin.
  */
 export async function loginOAuthWithPastedCode({ routing = null, input = process.stdin, longLived = false, tokenEndpoint = DEFAULT_TOKEN_ENDPOINT } = {}) {

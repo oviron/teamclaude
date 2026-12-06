@@ -4,7 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { createWriteStream, existsSync } from 'node:fs';
 import net from 'node:net';
-import { loadOrCreateConfig, loadConfig, loadConfigPersistingIds, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister } from './config.js';
+import { loadOrCreateConfig, loadConfig, loadConfigEnsuringIds, atomicConfigUpdate, getConfigPath, getCrashLogPath, getQuotaSeriesPath, getUsageDbPath, loadState, createStatePersister, withConfigLock, canonicalConfigPath } from './config.js';
 import { loadQuotaSeries, saveQuotaSeries } from './quota-series.js';
 import { installCrashHandlers } from './crash-log.js';
 import { AccountManager, distributionMode, accountRouting, isLongLived, resolveExpiryRouting } from './account-manager.js';
@@ -29,6 +29,9 @@ import {
   isTokenRejection,
   oauthIdentityFields,
 } from './identity.js';
+import { requireAccountRoute } from './account-egress.js';
+import { isManagedAccount, isPendingLogin, decodeManagedAccount, mirrorManagedCredentials, validateManagedConfig,
+  snapshotManagedTarget, requireManagedTarget, confirmManagedBinding, commitManagedCredentials } from './managed-account-config.js';
 import { resolveAccounts } from './resolve-accounts.js';
 import { loginCodex, startCodexLogin } from './codex-auth.js';
 import { isRemoteSession, openBrowser, PANEL_LOGIN_TIMEOUT_MS } from './login-flow.js';
@@ -46,7 +49,7 @@ import { ClaudeResetRedeemer } from './claude-resets.js';
 import { createResetActions } from './reset-actions.js';
 import { createDashboardLogin, WrongAccountError } from './dashboard-login.js';
 import { Warmer, warmApplicable } from './warmer.js';
-import { formatWarmupScheduleConfirmation, resolveWarmupConfig } from './warmup-schedule.js';
+import { formatWarmupScheduleConfirmation, resolveWarmupConfig, resolveWarmupSchedule } from './warmup-schedule.js';
 import { TUI, ACCOUNT_SORTS } from './tui.js';
 import { SessionTitles } from './session-titles.js';
 import { captureEarlyConsole } from './early-log.js';
@@ -63,15 +66,15 @@ import { ClientUsageTracker, UsageDimensionTracker } from './client-usage.js';
 import { buildClaudeEnvLines, bypassesAllHosts, clearSelfProxyEnvLines, encodePinComponent, LOCAL_LOGIN_HINT_WINDOW_MS, localLoginHint, mergeNoProxy, resolveClientMode } from './claude-env.js';
 import { serviceKind, installService, uninstallService, serviceStatus, renderService, logPath } from './service.js';
 import { formatTerminalTitle, titleSequence, TITLE_STACK_PUSH, TITLE_STACK_POP } from './terminal-title.js';
-import { getUpstreamProxy, describeProxy, describeSelfProxy, localListener, isSelfProxy } from './upstream-proxy.js';
-import { parseRoutingUrl, routingToUrl, describeRouting, checkRouting } from './account-routing.js';
+import { getUpstreamProxy, describeProxy, describeSelfProxy, localListener, resolveUpstreamProxy, setUpstreamProxy } from './upstream-proxy.js';
+import { routingToUrl, describeRouting, checkRouting } from './account-routing.js';
 import { proxyFetch } from './upstream-fetch.js';
 import { upstreamFor, applyAuthHeaders, providerForHost } from './provider.js';
 import { startEventLoopMonitor } from './event-loop-monitor.js';
 import { envVar } from './brand.js';
 import { loginCallback, loadCallbackToken, saveCallbackToken, callbackWhoami, logoutCallback, callbackClientId, getCallbackAuthPath } from './callback-auth.js';
 import { CredentialSync, refreshOutsideProxy } from './credential-sync.js';
-import { setRefreshTokenExpiry, createRefreshTokenExpiryWarner } from './refresh-token-expiry.js';
+import { setRefreshTokenExpiry, createRefreshTokenExpiryWarner, withFamilyExpiry } from './refresh-token-expiry.js';
 
 // The server's credential sync, once it runs; a CLI command that changes an
 // account on disk talks to the store through a sync of its own instead.
@@ -108,6 +111,7 @@ async function recordSignInWithCallback(entry) {
  * @param {Record<string, any>} entry
  */
 async function recordRemovalWithCallback(entry) {
+  if (isManagedAccount(entry)) return;
   try {
     const sync = standaloneCredentialSync();
     if (await sync.onAccountRemoved({ ...entry, credential: entry.accessToken }, { wait: false })) console.log('Recorded on callback.net: your other installs will remove it too.');
@@ -399,6 +403,12 @@ async function serverCommand() {
   // Token writes below pair rows by entry id against a re-read of the file, so
   // the ids have to be on disk before the first refresh, not just in memory.
   const config = await loadConfigWithIdsOnDisk();
+  const managedBaseline = new Map();
+  const rememberManagedSettings = () => {
+    managedBaseline.clear();
+    for (const row of config.accounts.filter(isManagedAccount)) managedBaseline.set(row.id, { ...row });
+  };
+  rememberManagedSettings();
   const persistSessionAffinity = config.persistSessionAffinity === true;
 
   // --log-to <dir>
@@ -423,7 +433,7 @@ async function serverCommand() {
   }
 
   const accounts = await resolveAccounts(config);
-  if (accounts.length === 0 && !syncMayFill) {
+  if (accounts.length === 0 && !syncMayFill && !config.accounts.some(isPendingLogin)) {
     console.error('No valid accounts after initialization');
     process.exit(1);
   }
@@ -457,7 +467,24 @@ async function serverCommand() {
     console.error(`[TeamClaude] Bad adaptiveDistribution setting in ${getConfigPath()}: ${err.message}`);
     process.exit(1);
   }
-  const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: config.distributeSessions, expiryRouting: config.expiryRouting, sessionAdvice: config.sessionAdvice, preferSoonestWeeklyReset: config.preferSoonestWeeklyReset, switchOnSessionReset: config.switchOnSessionReset, advisorEligibility: config.advisorEligibility, adaptive, listener: localListener(config) });
+  const persistManagedRefresh = (/** @type {import('./managed-account-config.js').ManagedLoginTarget} */ target, /** @type {string} */ sent, /** @type {(opts?: {budgetMs?: number}, route?: import('./account-egress.js').AccountRoute) => Promise<Record<string, any>>} */ refresh) =>
+    withManagedRefreshLock(async () => {
+      const current = await loadConfig({ applyProxy: false });
+      if (!current) throw new Error('Managed refresh config is missing');
+      const row = requireManagedTarget(current, target);
+      if (row.refreshToken !== sent) throw new Error('Managed refresh token changed; reload the config');
+      const snapshot = snapshotManagedTarget(current, row);
+      const tokens = await refresh({}, snapshot.route);
+      // A refresh retains the binding of the grant. If the endpoint supplies
+      // any identity evidence, it must agree with that binding.
+      const binding = confirmManagedBinding(target.providerBinding, tokens.issuedTo);
+      await atomicConfigUpdate(disk => {
+        if (requireManagedTarget(disk, snapshot).refreshToken !== sent) throw new Error('Managed refresh token changed; reload the config');
+        commitManagedCredentials(disk, snapshot, binding, tokens);
+      });
+      return tokens;
+    });
+  const accountManager = new AccountManager(accounts, threshold, { routes: config.routes, ramp: config.stormRamp, distributeSessions: config.distributeSessions, expiryRouting: config.expiryRouting, sessionAdvice: config.sessionAdvice, preferSoonestWeeklyReset: config.preferSoonestWeeklyReset, switchOnSessionReset: config.switchOnSessionReset, advisorEligibility: config.advisorEligibility, adaptive, listener: localListener(config), egressPolicy: config.proxy?.egressPolicy, persistManagedRefresh });
   // Names the activity log's session column from Claude Code's own on-disk
   // session titles. Built whether or not the TUI runs, so a reload has one
   // object to reconfigure.
@@ -528,10 +555,12 @@ async function serverCommand() {
   // refresh persistence below keeps in step for an account found on disk —
   // config, manager, disk — and the same guard against an entry already there.
   const admitAccount = (/** @type {Record<string, any>} */ entry) => {
-    if (config.accounts.some((/** @type {any} */ a) => sameIdentity(a, entry)) || accountManager.accounts.some((/** @type {any} */ a) => sameIdentity(a, entry))) return null;
-    config.accounts.push(entry);
-    ensureAccountIds(config.accounts);
+    if (config.accounts.some((/** @type {any} */ a) => sameIdentity(decodeManagedAccount(a), entry)) || accountManager.accounts.some((/** @type {any} */ a) => sameIdentity(a, entry))) return null;
+    validateManagedConfig({ ...config, accounts: [...config.accounts, entry] });
+    ensureAccountIds([entry]);
     const idx = accountManager.addAccount(entry);
+    if (idx < 0) return null;
+    config.accounts.push(entry);
     atomicConfigUpdate((/** @type {any} */ diskConfig) => {
       if (!diskConfig.accounts.some((/** @type {any} */ a) => sameIdentity(a, entry))) diskConfig.accounts.push(entry);
     }).catch((/** @type {any} */ err) => console.error(`[TeamClaude] Failed to save an account added from callback.net: ${err.message}`));
@@ -564,15 +593,22 @@ async function serverCommand() {
   activeCredentialSync = credentialSync;
   accountManager.setRefreshCoordinator((account, refresh, info) => credentialSync.coordinateRefresh(account, refresh, info));
   // Not awaited: the removal is done; the tombstone follows.
-  accountManager.onAccountRemoved((account) => { credentialSync.onAccountRemoved(account).catch(() => {}); });
+  accountManager.onAccountRemoved((account) => { if (!isManagedAccount(account)) credentialSync.onAccountRemoved(account).catch(() => {}); });
   // An account in error looks in the store for a token another install holds.
-  accountManager.onAccountError((account) => { credentialSync.onAccountError(account).catch(() => {}); });
+  accountManager.onAccountError((account) => { if (!isManagedAccount(account)) credentialSync.onAccountError(account).catch(() => {}); });
 
   // Persist refreshed tokens back to config (re-read from disk to avoid clobbering
   // accounts added externally, e.g. by `teamclaude import` while server is running)
   accountManager.onTokenRefresh((idx, newTokens) => {
     const account = accountManager.accounts[idx];
     if (!account) return;
+    if (isManagedAccount(account)) {
+      const row = config.accounts.find(a => a.id === account.id);
+      if (row && (row.credentialsVersion ?? 0) < account.credentialsVersion) {
+        mirrorManagedCredentials(row, { ...newTokens, providerBinding: account.providerBinding, credentialsVersion: account.credentialsVersion });
+      }
+      return;
+    }
     // Keep config.accounts in sync so the TUI save does not clobber fresh tokens.
     // A -1 means no config entry pairs with this account and the in-memory copy
     // keeps what it had; the disk write below is unaffected either way, since it
@@ -584,7 +620,7 @@ async function serverCommand() {
       const removed = removedAccountIds(config);
       for (const diskAcct of diskConfig.accounts) {
         // A row the TUI is in the middle of removing is not a new account (#422).
-        if (diskAcct?.id && removed.has(diskAcct.id)) continue;
+        if (isManagedAccount(diskAcct) || (diskAcct?.id && removed.has(diskAcct.id))) continue;
         const known = config.accounts.some(a => sameIdentity(a, diskAcct));
         if (!known) {
           // Same object into both lists, so the account carries its entry's id;
@@ -671,9 +707,20 @@ async function serverCommand() {
   const doReload = async () => {
     // With any id the file lacked written back: an account picked up here keeps
     // its entry's id, and its token writes find their row by it (#564).
-    const diskConfig = await loadConfigPersistingIds();
+    const diskConfig = await loadConfigEnsuringIds({ applyProxy: false });
     if (!diskConfig) return { added: 0, removed: 0 };
+    if (diskConfig.proxy?.egressPolicy !== config.proxy?.egressPolicy) {
+      throw Object.assign(new Error('Changing proxy.egressPolicy requires a restart'), { code: 'restart_required' });
+    }
+    validateManagedConfig(diskConfig, localListener(config));
+    const upstreamProxy = resolveUpstreamProxy(diskConfig);
+    if (diskConfig.proxy?.egressPolicy) {
+      validateAdaptiveConfig(diskConfig.adaptiveDistribution);
+      if (diskConfig.warmupSchedule) resolveWarmupSchedule(diskConfig.warmupSchedule);
+    }
     const { added, removed } = await syncAccountsFromDisk(diskConfig, config, accountManager);
+    setUpstreamProxy(upstreamProxy);
+    rememberManagedSettings();
     // `teamclaude callback login` notifies through a reload, so this is where a
     // fresh sign-in brings the store's accounts in; the pass is also what makes
     // an import or login on this install reach the other ones.
@@ -833,6 +880,17 @@ async function serverCommand() {
     return next;
   };
 
+  const saveAccountRouting = async (/** @type {string} */ id, /** @type {string|null} */ value) => {
+    await atomicConfigUpdate(disk => {
+      if (disk.proxy?.egressPolicy !== config.proxy?.egressPolicy) throw new Error('Changing proxy.egressPolicy requires a restart');
+      const row = disk.accounts.find(a => a?.id === id);
+      if (!row) throw new Error('Account changed while editing its route');
+      requireAccountRoute(value, { listener: localListener(config), policy: config.proxy?.egressPolicy });
+      row.routing = value;
+    });
+    await reloadAccounts();
+  };
+
   // The account half of a save. The TUI's save below starts with it, and the
   // MCP endpoint uses it alone: an account changed there is changed in-process,
   // on a server that may have no TUI to save for it, and writing the settings
@@ -840,15 +898,13 @@ async function serverCommand() {
   // spelled them out.
   const mergeAccountsOnto = (/** @type {Record<string, any>} */ diskConfig) => {
     diskConfig.accounts = mergeAccountsForSave(
-      config.accounts, accountManager.accounts, diskConfig.accounts, removedAccountIds(config),
+      config.accounts, accountManager.accounts, diskConfig.accounts, removedAccountIds(config), managedBaseline,
     );
-    // The written list omits them, so they are gone from disk too and there
-    // is nothing left to re-adopt. Holding the ids any longer would only
-    // refuse an account the operator re-adds later.
+  };
+  const accountsSaved = () => {
     clearRemovedAccountIds(config);
-    // And carries the additions, so a reload from now on finds their rows on
-    // disk and has no reason to drop them.
     clearAddedAccountIds(config);
+    rememberManagedSettings();
   };
 
   // Their lines are written through the console as it is when each is said,
@@ -893,8 +949,16 @@ async function serverCommand() {
         if (config.sessionTitles != null) diskConfig.sessionTitles = config.sessionTitles;
         // Persist the route table (edited from the TUI routes screen).
         if (config.routes != null) diskConfig.routes = config.routes;
-      }),
+      }).then(accountsSaved),
       syncAccounts: reloadAccounts,
+      saveAccountRouting,
+      importManagedAccount: async id => {
+        const target = await chooseManagedTarget(null, id);
+        const creds = await importCredentials(target.importFrom || '~/.claude/.credentials.json');
+        const outcome = await saveManagedSignIn(target, creds, { daemon: true, notify: false });
+        await reloadAccounts();
+        return outcome;
+      },
       // `l` key: sign in the chosen account's provider from inside the running
       // server. Same upsert the CLI uses — the account the BROWSER signed in as
       // is the one that gets the tokens, whichever row was picked — then an
@@ -910,6 +974,7 @@ async function serverCommand() {
       // always listens on 1455, because `ssh -L 1455:localhost:1455` makes it
       // reachable from the laptop.
       loginAccount: async (/** @type {Record<string, any>} */ account, /** @type {{ signal?: AbortSignal, onPrompt?: (prompt: import('./login-flow.js').LoginPrompt) => void }} */ { signal, onPrompt } = {}) => {
+        const managed = account && isManagedAccount(account) ? await chooseManagedTarget(account.name, account.id) : null;
         const remote = isRemoteSession();
         let outcome;
         if (account && providerOf(account) === 'codex') {
@@ -918,10 +983,13 @@ async function serverCommand() {
           onPrompt?.({ provider: 'codex', url: flow.url, remote, listening: flow.listening, note: flow.listenError?.message ?? null, submit: flow.submit });
           outcome = await upsertCodexAccount(undefined, await flow.credentials, null, false);
         } else {
-          const flow = await startOAuthLogin({ loopback: !remote, signal, timeoutMs: PANEL_LOGIN_TIMEOUT_MS });
+          const flow = await startOAuthLogin({ loopback: !remote, routing: managed?.route ?? (config.proxy?.egressPolicy ? requireAccountRoute(null, { policy: config.proxy.egressPolicy }) : undefined), signal, timeoutMs: PANEL_LOGIN_TIMEOUT_MS });
           if (flow.browserUrl && !signal?.aborted) openBrowser(flow.browserUrl);
           onPrompt?.({ provider: 'claude', url: flow.url, remote, listening: Boolean(flow.browserUrl), note: null, submit: flow.submit });
-          outcome = await upsertOAuthAccount(undefined, await flow.tokens, 'login', null, false, { fatal: false, notify: false });
+          const tokens = await flow.tokens;
+          outcome = managed
+            ? await saveManagedSignIn(managed, tokens, { daemon: true, notify: false })
+            : await upsertOAuthAccount(undefined, tokens, 'login', null, false, { fatal: false, notify: false, oauthRouting: config.proxy?.egressPolicy ? requireAccountRoute(null, { policy: config.proxy.egressPolicy }) : null });
         }
         await reloadAccounts();
         return outcome;
@@ -992,7 +1060,8 @@ async function serverCommand() {
 
   // Expose reload to the proxy's control endpoint (works with or without TUI).
   hooks.reload = reloadAccounts;
-  hooks.persistAccounts = () => atomicConfigUpdate(mergeAccountsOnto);
+  hooks.saveAccountRouting = saveAccountRouting;
+  hooks.persistAccounts = () => atomicConfigUpdate(mergeAccountsOnto).then(accountsSaved);
 
   // Account controls for the dashboard's POST /teamclaude/{priority,disable}.
   // Written through atomicConfigUpdate under the config lock, so a concurrent
@@ -1041,6 +1110,9 @@ async function serverCommand() {
     // Read live from the shared config (not a startup snapshot) so the TUI's
     // blocklist editor shows up in `status` immediately, the same way the
     // per-request gate in server.js picks it up.
+    ...(config.accounts.some(isPendingLogin) && {
+      pendingAccounts: config.accounts.filter(isPendingLogin).map(({ id, name }) => ({ id, name, status: 'pending_login' })),
+    }),
     blockedModels: [...(config.blockedModels || [])],
     // `compactBeforeSwitch` as the request path resolves it, read off the same
     // live object, with the count of requests it has answered since start.
@@ -1115,8 +1187,11 @@ async function serverCommand() {
   // No loopback listener, since the browser is on another machine; the same
   // upsert, which throws instead of exiting and leaves the reload to us.
   hooks.dashboardLogin = createDashboardLogin({
-    startLogin: startOAuthLogin,
-    upsert: (/** @type {Record<string, any>} */ tokens, /** @type {{ account?: string|null }} */ { account = null } = {}) => upsertOAuthAccount(undefined, tokens, 'login', null, false, { fatal: false, notify: false, renew: account }),
+    chooseTarget: chooseManagedTarget,
+    startLogin: options => startOAuthLogin({ ...options, routing: options.routing ?? (config.proxy?.egressPolicy ? requireAccountRoute(null, { policy: config.proxy.egressPolicy }) : null) }),
+    upsert: (tokens, { account, target }) => target
+      ? saveManagedSignIn(target, tokens, { daemon: true, notify: false })
+      : upsertOAuthAccount(undefined, tokens, 'login', null, false, { fatal: false, notify: false, renew: account, oauthRouting: config.proxy?.egressPolicy ? requireAccountRoute(null, { policy: config.proxy.egressPolicy }) : null }),
     reload: reloadAccounts,
   });
   const server = createProxyServer(accountManager, config, hooks, sx, clientUsage, dimensionUsage, { bindHost, drain, usageStore });
@@ -1305,6 +1380,73 @@ async function serverCommand() {
 
 // ── import ──────────────────────────────────────────────────
 
+/** @param {string|null|undefined} name @param {string|null} [id] @param {string|null} [org] */
+async function chooseManagedTarget(name, id = null, org = null) {
+  if (!name && !id) return null;
+  const config = await loadConfigEnsuringIds({ applyProxy: false });
+  if (!config) return null;
+  const candidates = id
+    ? config.accounts.filter(a => a?.id === id)
+    : matchAccounts(config.accounts.filter(Boolean).map(decodeManagedAccount), name, org);
+  if (!candidates.some(isManagedAccount)) {
+    if (id) throw new Error('Managed account is no longer configured');
+    return null;
+  }
+  if (candidates.length !== 1) throw new Error('Managed login target is ambiguous');
+  return snapshotManagedTarget(config, candidates[0]);
+}
+
+/** @template T @param {() => Promise<T>} fn */
+function withManagedRefreshLock(fn) {
+  // One grant at a time for this config, including imports whose scope has
+  // yet to be verified. The config transaction itself stays short.
+  return canonicalConfigPath(getConfigPath())
+    .then(path => withConfigLock(`${path}.oauth-refresh`, fn));
+}
+
+/** @param {import('./managed-account-config.js').ManagedLoginTarget} target @param {Record<string, any>} tokens */
+async function saveManagedSignIn(target, tokens, { daemon = false, notify = true } = {}) {
+  const save = async () => {
+    const current = await loadConfig({ applyProxy: false });
+    if (!current) throw new Error('Managed login target changed; start again');
+    requireManagedTarget(current, target);
+    const claimed = tokens.issuedTo;
+    const identified = tokens.longLived ? { creds: tokens, profile: null } : await profileForCredentials(tokens, target.route, {
+      renew: async () => {
+        const disk = await loadConfig({ applyProxy: false });
+        if (!disk) throw new Error('Managed login target changed; start again');
+        requireManagedTarget(disk, target);
+        const listener = localListener(disk);
+        const host = listener?.host === '0.0.0.0' ? '127.0.0.1' : listener?.host === '::' ? '::1' : listener?.host;
+        if (!daemon && listener && disk.accounts.some(a => a?.refreshToken === tokens.refreshToken) &&
+            await isProxyUp(listener.port, 600, host)) {
+          throw new Error('The running proxy owns this refresh token; import a fresh credential or stop the proxy first');
+        }
+        // A file can contain a refresh token already held by a different row.
+        if (disk.accounts.some(a => a?.id !== target.id && a?.refreshToken === tokens.refreshToken)) {
+          throw new Error('This refresh token is already assigned');
+        }
+        return withFamilyExpiry(tokens, await refreshAccessToken(tokens.refreshToken, undefined, target.route));
+      },
+    });
+    const { creds, profile } = identified;
+    if (profile?.status === 401 || profile?.code === 'TEAMCLAUDE_OAUTH_REDIRECT') throw new Error('Could not verify the OAuth credential');
+    const binding = confirmManagedBinding(creds.issuedTo, profile);
+    confirmManagedBinding(binding, claimed);
+    let name;
+    const saved = await atomicConfigUpdate(disk => {
+      name = commitManagedCredentials(disk, target, binding, creds).name;
+    });
+    return { saved, name };
+  };
+  const { saved, name } = tokens.refreshToken ? await withManagedRefreshLock(save) : await save();
+  if (notify) {
+    console.log(`Updated account "${safeLine(name, 64)}"`);
+    await notifyRunningServer(saved);
+  }
+  return { action: /** @type {const} */ ('updated'), name };
+}
+
 async function importCommand() {
   // First-run entry point: the file has to exist (and the egress proxy be
   // applied) before anything reaches the network. The list is not written back
@@ -1315,8 +1457,10 @@ async function importCommand() {
   let name = argValue('--name');
   const jsonStr = argValue('--json');
   // The profile lookup below is already the account's traffic.
-  const { routing, store } = loginRouting(config);
-  await requireWorkingRouting(routing, upstreamFor({ type: 'oauth' }, config.upstream));
+  const target = await chooseManagedTarget(name, null, argValue('--org'));
+  if (target && routingFlag(config).given) throw new Error('Set the managed route before importing credentials');
+  const { routing, store } = target ? { routing: null, store: false } : loginRouting(config);
+  if (!target) await requireWorkingRouting(routing, upstreamFor({ type: 'oauth' }, config.upstream));
 
   let creds;
   if (jsonStr) {
@@ -1341,7 +1485,7 @@ async function importCommand() {
       process.exit(1);
     }
   } else {
-    const fromPath = argValue('--from') || '~/.claude/.credentials.json';
+    const fromPath = argValue('--from') || target?.importFrom || '~/.claude/.credentials.json';
     try {
       creds = await importCredentials(fromPath);
     } catch (err) {
@@ -1350,7 +1494,10 @@ async function importCommand() {
     }
   }
 
-  await upsertOAuthAccount(name, creds, 'import', routing, store);
+  if (target) await saveManagedSignIn(target, creds);
+  else await upsertOAuthAccount(name, creds, 'import', routing, store, {
+    oauthRouting: config.proxy?.egressPolicy ? requireAccountRoute(routing, { policy: config.proxy.egressPolicy }) : routing,
+  });
 }
 
 // ── login ───────────────────────────────────────────────────
@@ -1393,7 +1540,7 @@ function refuseApiKeyName(config) {
  * @returns {{ given: boolean, routing: import('./account-routing.js').RoutingProxy|null }}
  * `given` is false when the flag is absent; given with a null routing is `none`.
  */
-function routingFlag() {
+function routingFlag(config) {
   // Both spellings, and a flag with nothing after it is an error rather than
   // an absent flag. Every other option here can afford to be ignored when it
   // is mistyped; this one cannot, because what happens instead is the sign-in
@@ -1408,7 +1555,8 @@ function routingFlag() {
   // Before the parse, which would read a bare word as a proxy HOST named "none".
   if (/^(none|off|-)$/i.test(raw)) return { given: true, routing: null };
   try {
-    return { given: true, routing: parseRoutingUrl(raw) };
+    const route = requireAccountRoute(raw, { listener: localListener(config), policy: config.proxy?.egressPolicy });
+    return { given: true, routing: route.kind === 'proxy' ? route.proxy : null };
   } catch (/** @type {any} */ err) {
     console.error(`Invalid --routing value: ${err.message}`);
     process.exit(1);
@@ -1431,9 +1579,8 @@ function routingFlag() {
  * `store` with a null routing means "clear it".
  */
 function loginRouting(config) {
-  const flag = routingFlag();
+  const flag = routingFlag(config);
   if (flag.given) {
-    refuseSelfRouting(flag.routing, config);
     return { routing: flag.routing, store: true };
   }
   const name = argValue('--name');
@@ -1441,23 +1588,6 @@ function loginRouting(config) {
   const stored = named.length === 1 ? accountRouting(named[0], localListener(config)) : null;
   if (stored) console.log(`Using the routing stored on "${named[0].name}": ${describeRouting(stored)}`);
   return { routing: stored, store: false };
-}
-
-/**
- * Exit when `routing` names this server's own listener. The MITM listener
- * intercepts api.anthropic.com, so a request tunnelled through it would come
- * straight back into forwardRequest and go around again; the fleet
- * upstreamProxy setting refuses the same address (resolveUpstreamProxy), and
- * the server drops such a routing on load (accountRouting), so writing it
- * would only store a value the server then ignores. Before the proxy test:
- * that test would pass, because this server does answer a CONNECT.
- * @param {import('./account-routing.js').RoutingProxy|null} routing
- * @param {Record<string, any>} config
- */
-function refuseSelfRouting(routing, config) {
-  if (!routing || !isSelfProxy(routing, localListener(config))) return;
-  console.error(`${describeRouting(routing)} is this server's own address; routing an account through it would loop back into this proxy.`);
-  process.exit(1);
 }
 
 /**
@@ -1682,8 +1812,7 @@ async function loginApiCommand() {
   }
   // The flag alone: an API key is always a NEW entry, so there is no stored
   // routing for it to borrow (and `none` is what it gets without the flag).
-  const { routing } = routingFlag();
-  refuseSelfRouting(routing, loaded);
+  const { routing } = routingFlag(loaded);
   await requireWorkingRouting(routing, upstreamFor({ type: 'apikey' }, loaded.upstream));
 
   const rl = createInterface({ input: process.stdin, output: process.stderr });
@@ -1721,8 +1850,13 @@ async function loginOAuthCommand({ pasteOnly = false, longLived = false } = {}) 
   const loaded = await loadOrCreateConfig(); // first run: create the file; the save re-reads it
   refuseApiKeyName(loaded);
   let name = argValue('--name');
-  const { routing, store } = loginRouting(loaded);
-  await requireWorkingRouting(routing, upstreamFor({ type: 'oauth' }, loaded.upstream));
+  const target = await chooseManagedTarget(name, null, argValue('--org'));
+  if (target && routingFlag(loaded).given) throw new Error('Set the managed route before starting OAuth');
+  const { routing, store } = target ? { routing: null, store: false } : loginRouting(loaded);
+  if (!target) await requireWorkingRouting(routing, upstreamFor({ type: 'oauth' }, loaded.upstream));
+  const oauthRouting = target?.route ?? (loaded.proxy?.egressPolicy
+    ? requireAccountRoute(routing, { policy: loaded.proxy.egressPolicy, listener: localListener(loaded) })
+    : routing);
 
   // Over SSH the browser flow cannot work: a browser opened here is one nobody
   // sees, and the laptop's browser cannot reach this machine's loopback
@@ -1732,7 +1866,7 @@ async function loginOAuthCommand({ pasteOnly = false, longLived = false } = {}) 
   if (remote) console.log('This looks like a remote session (SSH, or no display): sign in on any device and paste the code back here.\n');
   let creds;
   try {
-    creds = pasteOnly || remote ? await loginOAuthWithPastedCode({ routing, longLived }) : await loginOAuth({ routing });
+    creds = pasteOnly || remote ? await loginOAuthWithPastedCode({ routing: oauthRouting, longLived }) : await loginOAuth({ routing: oauthRouting });
   } catch (err) {
     // sanitizeText: as for Codex, the reason can quote the provider.
     console.error(`OAuth login failed: ${sanitizeText(err?.message || err)}`);
@@ -1744,7 +1878,8 @@ async function loginOAuthCommand({ pasteOnly = false, longLived = false } = {}) 
     process.exit(1);
   }
 
-  await upsertOAuthAccount(name, creds, 'login', routing, store);
+  if (target) await saveManagedSignIn(target, creds);
+  else await upsertOAuthAccount(name, creds, 'login', routing, store, { oauthRouting });
 }
 
 // ── env ─────────────────────────────────────────────────────
@@ -2442,7 +2577,7 @@ async function accountsCommand() {
   // third-party backend (`upstream`) row holds another API's key. Nor a
   // long-lived login: its token cannot read the profile (403). The prober
   // draws the same line (isAnthropicProbeTarget).
-  const isClaudeLogin = (/** @type {Record<string, any>} */ a) => a.type === 'oauth'
+  const isClaudeLogin = (/** @type {Record<string, any>} */ a) => !isManagedAccount(a) && a.type === 'oauth'
     && providerOf(a) === 'anthropic' && !a.upstream && !isLongLived(a);
 
   // Refresh expired tokens before fetching profiles. Each call goes by the
@@ -2503,6 +2638,7 @@ async function accountsCommand() {
   const removedIds = new Set();
   for (let i = config.accounts.length - 1; i >= 0; i--) {
     const a = config.accounts[i];
+    if (isManagedAccount(a)) continue;
     const p = profiles[i];
     if (p && !p.error) {
       if (p.accountUuid && a.accountUuid !== p.accountUuid) { a.accountUuid = p.accountUuid; touchedIds.add(a.id); }
@@ -2530,7 +2666,7 @@ async function accountsCommand() {
   // unique — they are the user-facing key for remove/api/selection.
   const orgCount = new Map();
   for (const a of config.accounts) {
-    if (a.accountUuid) orgCount.set(a.accountUuid, (orgCount.get(a.accountUuid) || 0) + 1);
+    if (!isManagedAccount(a) && a.accountUuid) orgCount.set(a.accountUuid, (orgCount.get(a.accountUuid) || 0) + 1);
   }
   for (const [i, a] of config.accounts.entries()) {
     const p = profiles[i];
@@ -2568,6 +2704,11 @@ async function accountsCommand() {
       continue;
     }
 
+    if (isManagedAccount(a)) {
+      console.log(`  [${i + 1}] ${safeLine(a.name, 64)} (OAuth)  ${isPendingLogin(a) ? 'pending_login' : 'bound'}`);
+      if (routeTag) console.log(`       Route: ${routeTag}`);
+      continue;
+    }
     // OAuth account
     const hasProfile = p && !p.error;
     const tier = hasProfile ? (p.hasClaudeMax ? 'Max' : p.hasClaudePro ? 'Pro' : 'subscription') : null;
@@ -3549,7 +3690,7 @@ async function releaseCommand() {
 // ── routing ─────────────────────────────────────────────────
 
 async function routingCommand() {
-  const config = await loadOrCreateConfig();
+  const config = await loadConfigWithIdsOnDisk();
   const name = args[1];
 
   if (!name) {
@@ -3568,12 +3709,19 @@ async function routingCommand() {
   const value = args[2] && !args[2].startsWith('--') ? args[2] : null;
 
   const upstreamUrl = upstreamFor(account, config.upstream);
+  const targetOnDisk = disk => {
+    const row = disk.accounts.find(a => a?.id === account.id && a.externalAccountId === account.externalAccountId);
+    if (!row) throw new ConfigOpError('Account changed while editing its route');
+    return row;
+  };
 
   if (!value) {
     const current = accountRouting(account, localListener(config));
     console.log(current
       ? `${account.name}: ${describeRouting(current)}`
-      : `${account.name}: no routing — the account uses the fleet egress (the upstream proxy when configured, direct otherwise)`);
+      : config.proxy?.egressPolicy === 'inference-only'
+        ? `${account.name}: direct egress`
+        : `${account.name}: no routing — the account uses the fleet egress (the upstream proxy when configured, direct otherwise)`);
     // On request only: showing a setting should not need the network.
     if (current && args.includes('--check')) {
       const check = await checkRouting(current, upstreamUrl);
@@ -3589,11 +3737,13 @@ async function routingCommand() {
 
   if (/^(none|off|-)$/i.test(value)) {
     const { config: saved, result: cleared } = await updateConfigOrExit(disk => {
-      const found = requireAccount(disk.accounts, name, argValue('--org'));
+      const found = targetOnDisk(disk);
+      requireAccountRoute(null, { listener: localListener(disk), policy: disk.proxy?.egressPolicy });
       delete found.routing;
       return found;
     });
-    console.log(`Cleared routing for "${cleared.name}" — it now uses the fleet egress`);
+    const egress = saved.proxy?.egressPolicy === 'inference-only' ? 'direct egress' : 'the fleet egress';
+    console.log(`Cleared routing for "${cleared.name}" — it now uses ${egress}`);
     await notifyRunningServer(saved);
     return;
   }
@@ -3601,14 +3751,14 @@ async function routingCommand() {
   /** @type {import('./account-routing.js').RoutingProxy|null} */
   let routing = null;
   try {
-    routing = parseRoutingUrl(value);
+    const route = requireAccountRoute(value, { listener: localListener(config), policy: config.proxy?.egressPolicy });
+    routing = route.kind === 'proxy' ? route.proxy : null;
   } catch (/** @type {any} */ err) {
     console.error(err.message);
     console.error('');
     console.error(ROUTING_USAGE);
     process.exit(1);
   }
-  refuseSelfRouting(routing, config);
   // Before the save, not after: on a running server the change is live at
   // once, and a mistyped password would take a working account out of rotation.
   await requireWorkingRouting(routing, upstreamUrl);
@@ -3616,7 +3766,8 @@ async function routingCommand() {
   // refresh token meanwhile, so the account is looked up again in a fresh read
   // of the file and only its routing is set there.
   const { config: saved, result: routed } = await updateConfigOrExit(disk => {
-    const found = requireAccount(disk.accounts, name, argValue('--org'));
+    const found = targetOnDisk(disk);
+    requireAccountRoute(value, { listener: localListener(disk), policy: disk.proxy?.egressPolicy });
     // Canonical form on disk: defaults spelled out, credentials percent-encoded.
     found.routing = routingToUrl(routing);
     return found;
@@ -3864,7 +4015,7 @@ function orgLabel(a) {
  * @param {boolean} [storeRouting] - false when `routing` was borrowed from the
  * existing entry rather than given with --routing: used, never written. True
  * with a null `routing` is `--routing none`: the entry's routing is cleared.
- * @param {{ fatal?: boolean, notify?: boolean, renew?: string | null }} [opts] The CLI exits on an
+ * @param {{ fatal?: boolean, notify?: boolean, renew?: string | null, oauthRouting?: import('./account-egress.js').OAuthRoute }} [opts] The CLI exits on an
  *   unidentifiable account and pokes a running server afterwards. The TUI's
  *   login runs INSIDE that server: it must survive a failed login (`fatal:
  *   false` throws instead) and reloads itself rather than over HTTP.
@@ -3874,7 +4025,7 @@ function orgLabel(a) {
  *   written (signInMatchesEntry).
  * @returns {Promise<{ action: 'updated' | 'added', name: string }>}
  */
-async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true, renew = null } = {}) {
+async function upsertOAuthAccount(name, creds, source = 'unknown', routing = null, storeRouting = false, { fatal = true, notify = true, renew = null, oauthRouting = routing } = {}) {
   // Fetch profile to auto-name and deduplicate by account+org identity. A
   // credentials file is routinely past its access token's hour while its
   // refresh token is still good, so a stale token is renewed first and the
@@ -3890,8 +4041,8 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
   // signed in there: the token being imported may be one the store holds, and
   // so one other installs hold too.
   /** @type {{ creds: Record<string, any>, profile: Record<string, any> }} */
-  const identified = longLived ? { creds, profile: { error: 'a long-lived token cannot read its profile', status: null } } : await profileForCredentials(creds, routing, {
-    renew: (c) => refreshOutsideProxy({ name: name || 'imported account', type: 'oauth', accessToken: c.accessToken, refreshToken: c.refreshToken, expiresAt: c.expiresAt, refreshTokenExpiresAt: c.refreshTokenExpiresAt }, (o) => refreshAccessToken(c.refreshToken, undefined, routing, o), { force: true })
+  const identified = longLived ? { creds, profile: { error: 'a long-lived token cannot read its profile', status: null } } : await profileForCredentials(creds, oauthRouting, {
+    renew: (c) => refreshOutsideProxy({ name: name || 'imported account', type: 'oauth', accessToken: c.accessToken, refreshToken: c.refreshToken, expiresAt: c.expiresAt, refreshTokenExpiresAt: c.refreshTokenExpiresAt }, (o) => refreshAccessToken(c.refreshToken, undefined, oauthRouting, o), { force: true })
       .then((t) => t ?? Promise.reject(new Error('token not renewed'))),
   });
   creds = identified.creds;
@@ -3977,7 +4128,11 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
     // Deduplicate by account+org identity (same email in a different org is a
     // distinct account), then by name — but only where the name is not standing in
     // for a different account+org, which is exactly the multi-org case below.
-    let idx = findUpsertTarget(config.accounts, account);
+    const managedMatch = config.accounts.find(a => isManagedAccount(a) &&
+      (a.name === account.name || (a.providerBinding?.accountUuid === account.accountUuid &&
+        a.providerBinding?.orgUuid === account.orgUuid)));
+    if (managedMatch) throw new ConfigOpError('Select the managed account explicitly before signing in');
+    let idx = findUpsertTarget(config.accounts.map(a => isManagedAccount(a) ? null : a), account);
     if (renew != null) {
       // Checked against this fresh read, so an entry renamed or removed since
       // the sign-in started is not written to under its old name.
@@ -4017,7 +4172,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       // email name would collide — disambiguate both with " (org)".
       if (!userNamed && account.accountUuid) {
         const collisions = config.accounts.filter(
-          a => a.accountUuid === account.accountUuid && !sameIdentity(a, account)
+          a => !isManagedAccount(a) && a.accountUuid === account.accountUuid && !sameIdentity(a, account)
         );
         if (collisions.length > 0) {
           for (const c of collisions) {
@@ -4214,9 +4369,9 @@ async function notifyRunningServer(config) {
 // Quick liveness probe: is something listening on the local proxy port?
 // A successful TCP connect is enough (the proxy is local). Times out fast so a
 // down proxy doesn't add noticeable latency to `claude` launches via the alias.
-function isProxyUp(port, timeout = 600) {
+function isProxyUp(port, timeout = 600, host = '127.0.0.1') {
   return new Promise(resolve => {
-    const socket = net.connect({ host: '127.0.0.1', port });
+    const socket = net.connect({ host, port });
     const done = up => { socket.destroy(); resolve(up); };
     socket.setTimeout(timeout);
     socket.once('connect', () => done(true));

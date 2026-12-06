@@ -1849,9 +1849,24 @@ ${SHARED_HELPERS}
         var card = renderAccount(a, s.currentAccount, currentAccounts, s.switchThreshold, s.switchThresholds, s.caller);
         // The reset panel is page state drawn into the card on every render,
         // since the poll rebuilds the card it belongs to.
+        if (a.managed && callerCan(s.caller, '/teamclaude/login/start')) {
+          var renew = el('button', 'act', 'Sign in');
+          renew.addEventListener('click', function () { doLoginStart(renew, a.name, a.id); });
+          card.appendChild(renew);
+        }
         if (resetPanel && resetPanel.key === cardNoteKey(a)) card.appendChild(renderResetPanel(resetPanel));
         box.appendChild(card);
       });
+    });
+    (s.pendingAccounts || []).forEach(function (a) {
+      var card = el('div', 'acct');
+      card.appendChild(el('span', 'name', a.name));
+      card.appendChild(el('span', 'tag', 'pending_login'));
+      var loginButton = el('button', '', 'Sign in');
+      loginButton.disabled = !callerCan(s.caller, '/teamclaude/login/start');
+      loginButton.addEventListener('click', function () { doLoginStart(loginButton, a.name, a.id); });
+      card.appendChild(loginButton);
+      acc.appendChild(card);
     });
     renderProblems(s);
     renderRoutes(s);
@@ -2006,9 +2021,9 @@ ${SHARED_HELPERS}
     });
   }
 
-  function doLoginStart(btn) {
+  function doLoginStart(btn, account, targetId) {
     btn.disabled = true;
-    postJson(loginRequest('start', null, localStorage.getItem(KEY)))
+    postJson(loginRequest('start', account ? { account: account, targetId: targetId } : null, localStorage.getItem(KEY)))
       .then(function (a) {
         if (!a) return;
         if (!a.json.ok) { note('error', 'add account failed' + (a.json.error ? ': ' + a.json.error : '')); return; }

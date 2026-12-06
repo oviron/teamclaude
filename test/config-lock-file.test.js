@@ -2,7 +2,7 @@ import { test, mock } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { mkdtemp, readFile, readdir, writeFile, utimes } from 'node:fs/promises';
-import { mkdirSync, unlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { mkdirSync, unlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
@@ -12,13 +12,12 @@ import { join } from 'node:path';
 // rotated refresh token — which costs a re-login. Writers therefore hold an
 // advisory lock file, `<config>.lock`, across the read-modify-write. These pin
 // the protocol other clients interoperate with: exclusive create, a JSON body
-// of {pid, at}, staleness by age or dead pid, a bounded wait, and that the lock
-// is advisory — a writer that cannot get it still writes.
+// of {pid, at}, recovery of a dead owner, and refusal after a bounded wait.
 
 // `lockWaitMs` is the wait budget for the run, when a test's assertions depend
 // on it: a test that must observe a release before the budget runs out gets a
 // budget no scheduler stall can exhaust; a test of the budget itself gets a
-// short one, so it is fast and its lower bound is the only timing it asserts.
+// short one and asserts the resulting refusal.
 async function withConfigDir(fn, { lockWaitMs = null } = {}) {
   const dir = await mkdtemp(join(tmpdir(), 'tc-lock-'));
   const prev = process.env.TEAMCLAUDE_CONFIG;
@@ -74,15 +73,15 @@ test('two concurrent atomicConfigUpdate calls both land', async () => {
   });
 });
 
-test('a lock older than 10 s is broken even though its pid is alive', async () => {
-  await withConfigDir(async ({ dir, cfg, path, lockPath }) => {
-    await writeFile(lockPath, JSON.stringify({ pid: process.pid, at: Date.now() - 60_000 }));
-    const { warnings, restore } = captureBypassWarnings();
-    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); }
-    assert.deepEqual(warnings, [], 'a stale lock is broken, not waited out and bypassed');
-    assert.deepEqual(await readJson(path), { fresh: true });
-    assert.deepEqual(await readdir(dir), ['teamclaude.json'], 'the stale lock is gone');
-  });
+test('a lock older than 10 s still excludes another writer while its pid lives', async () => {
+  await withConfigDir(async ({ cfg, path, lockPath }) => {
+    await cfg.saveConfig({ original: true });
+    const owner = { pid: process.pid, at: Date.now() - 60_000 };
+    await writeFile(lockPath, JSON.stringify(owner));
+    await assert.rejects(cfg.saveConfig({ fresh: true }), /still held by another process/);
+    assert.deepEqual(await readJson(path), { original: true });
+    assert.deepEqual(await readJson(lockPath), owner);
+  }, { lockWaitMs: 1 });
 });
 
 test('a fresh lock whose pid is dead is broken', async () => {
@@ -153,28 +152,17 @@ test('the lock is released after a success and after a throwing mutator', async 
   });
 });
 
-test('a lock that stays held past the wait budget is bypassed with one warning, and left in place', async () => {
-  // A short budget: what is asserted is that the writer waited at least that
-  // long and then gave up with one warning. How much later it actually ran is
-  // the scheduler's, not the code's, so no upper bound.
+test('a lock held past the wait budget rejects the write and leaves both files intact', async () => {
   await withConfigDir(async ({ cfg, path, lockPath }) => {
-    // Fresh, and the pid is alive (ours): nothing lets a writer break it.
+    await cfg.saveConfig({ original: true });
     const body = { pid: process.pid, at: Date.now() };
     await writeFile(lockPath, JSON.stringify(body));
-    const { warnings, restore } = captureBypassWarnings();
-    try {
-      const started = Date.now();
-      await cfg.saveConfig({ fresh: true });
-      const waited = Date.now() - started;
-      assert.ok(waited >= 200, `gave up no sooner than the budget (waited ${waited}ms)`);
-    } finally {
-      restore();
-    }
-    assert.deepEqual(await readJson(path), { fresh: true }, 'the write still landed');
-    assert.equal(warnings.length, 1, warnings.join('\n'));
-    assert.match(warnings[0], /teamclaude\.json\.lock is still held by another process after 200ms/);
-    assert.deepEqual(await readJson(lockPath), body, 'the other holder\'s lock was not touched');
-  }, { lockWaitMs: 200 });
+    let mutated = false;
+    await assert.rejects(cfg.atomicConfigUpdate(() => { mutated = true; }), /still held by another process after 1ms/);
+    assert.equal(mutated, false);
+    assert.deepEqual(await readJson(path), { original: true });
+    assert.deepEqual(await readJson(lockPath), body);
+  }, { lockWaitMs: 1 });
 });
 
 // A reader with nothing to write takes no lock: loadConfigEnsuringIds decides
@@ -217,54 +205,45 @@ test('a waiter that judged a lock stale does not remove the fresh lock a faster 
       }
       return realKill(pid, signal);
     });
-    const { warnings, restore } = captureBypassWarnings();
-    let lockDuringUpdate;
+    let mutated = false;
     try {
-      await cfg.atomicConfigUpdate(async () => {
-        lockDuringUpdate = await readFile(lockPath, 'utf-8').catch(err => err.code);
-      });
+      await assert.rejects(cfg.atomicConfigUpdate(() => { mutated = true; }), /still held/);
     } finally {
-      restore();
       mock.restoreAll();
       holder.kill();
       await new Promise(resolve => holder.on('exit', resolve));
     }
     assert.ok(interleaved, 'the interleaving point was reached');
-    assert.equal(lockDuringUpdate, JSON.stringify(aBody), 'A\'s fresh lock was left standing, not unlinked by B');
-    assert.equal(warnings.length, 1, 'B waited out the live holder and gave up once: ' + warnings.join('\n'));
+    assert.equal(mutated, false);
+    assert.deepEqual(await readJson(lockPath), aBody, "the faster writer's lock survived");
   }, { lockWaitMs: 200 });
 });
 
-test('a steal guard left by a crashed waiter does not block breaking a stale lock', async () => {
+test('a held break guard requires operator recovery even when the file is old', async () => {
   await withConfigDir(async ({ dir, cfg, path, lockPath }) => {
-    writeFileSync(lockPath, JSON.stringify({ pid: await deadPid(), at: Date.now() }));
+    await cfg.saveConfig({ original: true });
+    const body = { pid: await deadPid(), at: Date.now() };
+    writeFileSync(lockPath, JSON.stringify(body));
     const guardPath = `${lockPath}.steal`;
     writeFileSync(guardPath, '');
     const old = new Date(Date.now() - 60_000);
     await utimes(guardPath, old, old);
-    const { warnings, restore } = captureBypassWarnings();
-    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); }
-    assert.deepEqual(warnings, [], 'recovered without bypassing the lock');
-    assert.deepEqual(await readJson(path), { fresh: true });
-    assert.deepEqual(await readdir(dir), ['teamclaude.json'], 'neither lock nor guard remains');
-  }, { lockWaitMs: 600_000 });
+    await assert.rejects(cfg.saveConfig({ fresh: true }), /still held/);
+    assert.deepEqual(await readJson(path), { original: true });
+    assert.deepEqual(await readJson(lockPath), body);
+    assert.deepEqual((await readdir(dir)).sort(), ['teamclaude.json', 'teamclaude.json.lock', 'teamclaude.json.lock.steal']);
+  }, { lockWaitMs: 1 });
 });
 
-test('a stale lock that cannot be removed falls back to the wait budget instead of spinning', async () => {
-  // A non-empty directory at the lock path reads as garbled and old (stale) but
-  // unlink refuses it, as it would a stale lock owned by another user in a
-  // sticky directory. The waiter must give up at the budget, not retry forever.
+test('an unrecognizable lock is left for operator recovery', async () => {
   await withConfigDir(async ({ cfg, path, lockPath }) => {
+    await cfg.saveConfig({ original: true });
     mkdirSync(lockPath);
     writeFileSync(join(lockPath, 'keep'), '');
-    const old = new Date(Date.now() - 60_000);
-    utimesSync(lockPath, old, old);
-    const { warnings, restore } = captureBypassWarnings();
-    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); }
-    assert.equal(warnings.length, 1, warnings.join('\n'));
-    assert.deepEqual(await readJson(path), { fresh: true }, 'the write still landed');
-    assert.deepEqual(await readdir(lockPath), ['keep'], 'the unremovable lock was left alone');
-  }, { lockWaitMs: 200 });
+    await assert.rejects(cfg.saveConfig({ fresh: true }), /still held/);
+    assert.deepEqual(await readJson(path), { original: true });
+    assert.deepEqual(await readdir(lockPath), ['keep']);
+  }, { lockWaitMs: 1 });
 });
 
 test('a waiter does not break a stale lock while another waiter holds the break guard', async () => {
@@ -283,10 +262,8 @@ test('a waiter does not break a stale lock while another waiter holds the break 
       }
       return realKill(pid, signal);
     });
-    const { warnings, restore } = captureBypassWarnings();
-    try { await cfg.saveConfig({ fresh: true }); } finally { restore(); mock.restoreAll(); }
+    try { await assert.rejects(cfg.saveConfig({ fresh: true }), /still held/); } finally { mock.restoreAll(); }
     assert.ok(interleaved, 'the interleaving point was reached');
     assert.deepEqual(await readJson(lockPath), body, 'the lock was not broken under the other breaker');
-    assert.equal(warnings.length, 1, warnings.join('\n'));
-  }, { lockWaitMs: 200 });
+  }, { lockWaitMs: 1 });
 });

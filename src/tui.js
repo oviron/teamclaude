@@ -1,3 +1,5 @@
+import { isManagedAccount, isPendingLogin, decodeManagedAccount } from './managed-account-config.js';
+import { requireAccountRoute } from './account-egress.js';
 import { createWriteStream } from 'node:fs';
 import { RESET_OPEN_TTL_MS } from './reset-readings.js';
 import { gatingUtilization, familyLabel, heldFamilyRefusals } from './model.js';
@@ -18,8 +20,8 @@ import { formatPercent, heldFableResets, heldResetCredits, showSessionRow, showW
 import { cacheUsageLabel, cacheUsageState } from './usage-label.js';
 import { statusLabel } from './error-type.js';
 import { resolveMaxUsage, resolveMaxSpendMinor, switchThresholdDiffs, modelLabel, EFFORT_SEP } from './model.js';
-import { parseProxyUrl, proxyToUrl, describeProxy, describeSelfProxy, resolveUpstreamProxy, setUpstreamProxy, getUpstreamProxy, localListener, isSelfProxy } from './upstream-proxy.js';
-import { describeRouting, parseRoutingUrl, routingToUrl, checkRouting } from './account-routing.js';
+import { parseProxyUrl, proxyToUrl, describeProxy, describeSelfProxy, resolveUpstreamProxy, setUpstreamProxy, getUpstreamProxy, localListener } from './upstream-proxy.js';
+import { describeRouting, routingToUrl, checkRouting } from './account-routing.js';
 import { sanitizeText, safeLine } from './safe-text.js';
 import { refreshTokenExpiryWarning, knownRefreshTokenExpiry, setRefreshTokenExpiry } from './refresh-token-expiry.js';
 // The setting rules live in one module; the CLI, the MCP tools and this screen
@@ -900,7 +902,7 @@ function resetExpiry(at, now) {
 // ── TUI class ────────────────────────────────────────────────
 
 export class TUI {
-  constructor({ accountManager, config, saveConfig, syncAccounts, onQuit, sx = null, probeQuota = null, resetActions = /** @type {ReturnType<typeof import('./reset-actions.js').createResetActions>|null} */ (null),
+  constructor({ accountManager, config, saveConfig, syncAccounts, saveAccountRouting = null, importManagedAccount = null, onQuit, sx = null, probeQuota = null, resetActions = /** @type {ReturnType<typeof import('./reset-actions.js').createResetActions>|null} */ (null),
     // Cast so the destructured binding is the callback type, not `null`: index.js passes a function here.
     loginAccount = /** @type {LoginAccount | null} */ (null),
     // The reset panel reads one clock value per frame; tests can fix it.
@@ -933,6 +935,8 @@ export class TUI {
     this.config = config;
     this.saveConfig = saveConfig;
     this.syncAccounts = syncAccounts;
+    this.saveAccountRouting = saveAccountRouting;
+    this.importManagedAccount = importManagedAccount;
     this.onQuit = onQuit;
     this.sx = sx;            // sx.org proxy manager (may be null)
     this.sxBalance = null;   // last fetched sx.org balance, for the settings screen
@@ -1402,6 +1406,12 @@ export class TUI {
     this.render();
   }
 
+  _pendingLoginRows() {
+    return this.remote
+      ? (Array.isArray(this.am.status?.pendingAccounts) ? this.am.status.pendingAccounts : [])
+      : (this.config?.accounts || []).filter(isPendingLogin);
+  }
+
   _keyNormal(k) {
     if (k === 'q') { this.stop(); this.onQuit?.(); }
     else if (k === 's' && this.am.accounts.length > 0) {
@@ -1421,6 +1431,17 @@ export class TUI {
     // in 'error' until someone signs in again, and that someone is usually
     // looking at this screen. The cursor starts on the first account that needs
     // it, so the common case is `l`, Enter.
+    else if (k === 'l' && this.loginAccount && this._pendingLoginRows().length > 0) {
+      const options = this._pendingLoginRows().map(a => ({ label: `${a.name} · pending_login`, value: a.id }));
+      options.push(...this.am.accounts.filter(a => a.type === 'oauth').map(a => ({ label: a.name, value: a.id })));
+      this._openPicker({ title: 'Sign in to account', hint: '', multi: false, selected: null, items: options,
+        cb: id => {
+          const index = this.am.accounts.findIndex(a => a.id === id);
+          void this._doLogin(index, id);
+        },
+      });
+      this.pickReturn = 'normal';
+    }
     else if (k === 'l' && this.loginAccount && this.am.accounts.length > 0) {
       const order = this._displayOrder();
       const broken = order.find((/** @type {number} */ i) => this.am.accounts[i]?.status === 'error');
@@ -1650,7 +1671,7 @@ export class TUI {
     // answer the same question at different scopes. Named "proxy", not
     // "routing": "Manage routing" above is the per-model routes screen, and two
     // rows sharing a word would send the operator to the wrong one.
-    if (this.am.accounts.length > 0) {
+    if (this.am.accounts.length > 0 || this._pendingLoginRows().length > 0) {
       fields.push({
         id: 'accountProxy',
         label: 'Account proxy',
@@ -1659,7 +1680,18 @@ export class TUI {
           const n = this.am.accounts.filter((/** @type {any} */ a) => a.routing).length;
           return n ? green(`${n} of ${this.am.accounts.length} routed`) : dim('(none)');
         },
-        enter: () => { this.mode = 'select'; this.selAction = 'routing'; this.selIdx = this._displayOrder()[0] ?? 0; this.selReturn = 'settings'; },
+        enter: () => {
+          const pending = this._pendingLoginRows();
+          if (!pending.length) {
+            this.mode = 'select'; this.selAction = 'routing'; this.selIdx = this._displayOrder()[0] ?? 0; this.selReturn = 'settings';
+            return;
+          }
+          this._openPicker({ title: 'Account proxy', hint: '', multi: false, selected: null,
+            items: [...this.am.accounts, ...pending].map(a => ({ label: a.name, value: a.id })),
+            cb: id => this._promptAccountRouting(this.am.accounts.findIndex(a => a.id === id), id),
+          });
+          this.pickReturn = 'settings';
+        },
       });
     }
 
@@ -1929,7 +1961,24 @@ export class TUI {
   // The add chooser is opened from the settings screen (g → Add account), so
   // every exit path returns there.
   _keyAdd(k) {
-    if (k === 'i') { this._doImport(); this.mode = 'settings'; }
+    if (k === 'i') {
+      const managed = this.importManagedAccount ? this.config.accounts.filter(isManagedAccount) : [];
+      if (managed.length) {
+        this._openPicker({ title: 'Import credentials into account', hint: '', multi: false, selected: managed[0].id,
+          items: [...managed.map(a => ({ label: a.name, value: a.id })), { label: 'New account', value: '' }],
+          cb: id => {
+            if (!id) { void this._doImport(); return; }
+            void this.importManagedAccount(id)
+              .then(outcome => this._addLog(`Imported account "${safeLine(outcome.name, 64)}"`))
+              .catch(err => this._addLog(`Import failed: ${err.message}`));
+          },
+        });
+        this.pickReturn = 'settings';
+      } else {
+        this.mode = 'settings';
+        void this._doImport();
+      }
+    }
     else if (k === 'k') {
       this.mode = 'input';
       this.inputReturn = 'settings';
@@ -2030,8 +2079,8 @@ export class TUI {
   // it, and takes the pasted answer. Fire-and-forget all the same: the flow
   // waits on a human for minutes, and the requests and the activity pane go on
   // meanwhile.
-  async _doLogin(/** @type {number} */ idx) {
-    const acct = this.am.accounts[idx];
+  async _doLogin(/** @type {number} */ idx, /** @type {string|null} */ id = null) {
+    const acct = this.am.accounts[idx] ?? (id && this.config?.accounts?.find(a => a.id === id && isPendingLogin(a)));
     if (!acct) { this._addLog('That account is no longer listed'); return; }
     if (!this.loginAccount) { this._addLog('Login unavailable'); return; }
     if (acct.type !== 'oauth') { this._addLog(`"${acct.name}" is not an OAuth account — nothing to sign in to`); return; }
@@ -2039,7 +2088,7 @@ export class TUI {
     // file it points at, so tokens the upsert wrote onto the row would be
     // ignored on the next reload and the account would land back in `error`.
     const entry = acct.id ? this.config?.accounts?.find((/** @type {any} */ c) => c.id === acct.id) : null;
-    if (entry?.importFrom) { this._addLog(`"${acct.name}" reads its tokens from ${entry.importFrom} — sign in there instead`); return; }
+    if (entry?.importFrom && !isManagedAccount(entry)) { this._addLog(`"${acct.name}" reads its tokens from ${entry.importFrom} — sign in there instead`); return; }
     // A long-lived account (long-lived.js) is renewed by its own login, which
     // asks for a year-long, inference-only token. The sign-in here is the
     // ordinary one: onto an entry that carries the account's ids it would turn
@@ -2057,10 +2106,10 @@ export class TUI {
         signal: controller.signal,
         onPrompt: prompt => this._loginPrompted(controller, prompt),
       });
-      if (outcome?.name && outcome.name !== acct.name) {
+      if (outcome?.name && outcome.name !== acct.name && !isManagedAccount(acct)) {
         this._addLog(`Signed in as "${outcome.name}" (${outcome.action}), not "${acct.name}" — that one still needs a login`);
       } else {
-        this._addLog(`Logged in "${acct.name}"`);
+        this._addLog(`Logged in "${safeLine(outcome?.name || acct.name, 64)}"`);
       }
     } catch (/** @type {any} */ e) {
       // A cancel is the operator's own Esc: one line saying so, not a failure.
@@ -2299,14 +2348,14 @@ export class TUI {
     this.mode = 'settings';
   }
 
-  /** @param {number} idx */
-  _promptAccountRouting(idx) {
-    const acct = this.am.accounts[idx];
+  /** @param {number} idx @param {string|null} [id] */
+  _promptAccountRouting(idx, id = null) {
+    const acct = this.am.accounts[idx] ?? (id && this._pendingLoginRows().find(a => a.id === id));
     if (!acct) return;
     // `none`, as the CLI and the MCP tool spell it: _promptInput drops a blank
     // entry, which is the right meaning for blank here too (no change).
     this._promptInput(`Proxy for ${safeLine(acct.name, 40)} (URL${acct.routing ? ', or none to clear' : ''})`,
-      (/** @type {string} */ v) => this._doSetAccountRouting(idx, v.trim()));
+      (/** @type {string} */ v) => this._doSetAccountRouting(idx, v.trim(), id));
   }
 
   /** Set or clear one account's own proxy. A new URL is tested first, as the
@@ -2314,25 +2363,19 @@ export class TUI {
    *  is made, so a mistyped password would take a serving account out of
    *  rotation with the operator watching.
    *  @param {number} idx
-   *  @param {string} value */
-  async _doSetAccountRouting(idx, value) {
-    const acct = this.am.accounts[idx];
+   *  @param {string} value @param {string|null} [id] */
+  async _doSetAccountRouting(idx, value, id = null) {
+    const acct = (id ? this.am.accounts.find(a => a.id === id) || this._pendingLoginRows().find(a => a.id === id) : this.am.accounts[idx]);
     if (!acct) return;
     let routing = null;
-    if (!/^(none|off|-)$/i.test(value)) {
-      try {
-        routing = parseRoutingUrl(value);
-      } catch (/** @type {any} */ e) {
-        this._addLog(`Invalid proxy: ${e.message}`);
-        return;
-      }
-      if (!routing) return;
-      // Our own listener would pass the test below (this server answers a
-      // CONNECT) and then loop every request straight back in.
-      if (isSelfProxy(routing, localListener(this.config))) {
-        this._addLog(`Proxy not set: ${describeRouting(routing)} is this server's own address, and would loop back into it`);
-        return;
-      }
+    try {
+      const route = requireAccountRoute(value, { listener: localListener(this.config), policy: this.config.proxy?.egressPolicy });
+      routing = route.kind === 'proxy' ? route.proxy : null;
+    } catch (/** @type {any} */ e) {
+      this._addLog(`${e.code === 'self_routing' ? 'Proxy not set' : 'Invalid proxy'}: ${e.message}`);
+      return;
+    }
+    if (routing) {
       this._addLog(`Testing ${describeRouting(routing)}...`);
       if (this.running) this.render();
       const check = await this._testRouting(routing, upstreamFor(acct, this.config.upstream));
@@ -2346,15 +2389,23 @@ export class TUI {
     // Resolved before the await below: a manager index is not a config index
     // (see _doToggleDisabled).
     const cfgIdx = configIndexFor(this.config.accounts, this.am.accounts, idx);
-    this.am.setRouting(idx, routing);
-    // An explicit null, not a deleted key: the save merges over the on-disk
-    // entry, and a missing key would leave the old `routing` standing.
-    if (cfgIdx >= 0) this.config.accounts[cfgIdx].routing = routing ? routingToUrl(routing) : null;
-    try { await this.saveConfig(this.config); }
-    catch (/** @type {any} */ e) { this._addLog(`Failed to save: ${e.message}`); }
+    const stored = routing ? routingToUrl(routing) : null;
+    try {
+      if (this.saveAccountRouting && (this.config.proxy?.egressPolicy || isManagedAccount(acct))) {
+        await this.saveAccountRouting(acct.id, stored);
+      } else {
+        if (this.am.accounts[idx] !== acct) throw new Error('Account changed while testing its route');
+        this.am.setRouting(idx, routing);
+        if (cfgIdx >= 0) this.config.accounts[cfgIdx].routing = stored;
+        await this.saveConfig(this.config);
+      }
+    } catch (/** @type {any} */ e) {
+      this._addLog(`Failed to save: ${e.message}`);
+      return;
+    }
     this._addLog(routing
       ? `"${safeLine(acct.name, 64)}" now leaves through ${describeRouting(routing)}`
-      : `Cleared the proxy for "${safeLine(acct.name, 64)}"; it uses the fleet egress`);
+      : `Cleared the proxy for "${safeLine(acct.name, 64)}"; it uses ${this.config.proxy?.egressPolicy ? 'direct egress' : 'the fleet egress'}`);
     if (this.running) this.render();
   }
 
@@ -2545,7 +2596,8 @@ export class TUI {
     try {
       this._addLog('Importing credentials...');
       const creds = await this._readCredentials('~/.claude/.credentials.json');
-      const profile = await this._readProfile(creds.accessToken);
+      const routing = this.config.proxy?.egressPolicy ? requireAccountRoute(null, { policy: this.config.proxy.egressPolicy }) : undefined;
+      const profile = await this._readProfile(creds.accessToken, routing);
 
       if (!canUpsertOAuthAccount(profile, false)) {
         this._addLog(`Import refused: could not identify OAuth account — ${profile?.error || 'profile unavailable'}`);
@@ -2582,7 +2634,12 @@ export class TUI {
       // standing in for a different account+org. Both organizations of one person
       // carry the same email-derived name, and overwriting on that match drops an
       // account here AND rewrites the running one's identity below.
-      const idx = findUpsertTarget(this.config.accounts, entry);
+      if (this.config.accounts.some(a => isManagedAccount(a) &&
+          (a.name === entry.name || sameIdentity(decodeManagedAccount(a), entry)))) {
+        this._addLog('Import refused: use teamclaude import --name with the managed account');
+        return;
+      }
+      const idx = findUpsertTarget(this.config.accounts.map(a => isManagedAccount(a) ? null : a), entry);
 
       if (idx >= 0) {
         const prev = this.config.accounts[idx];
@@ -2626,7 +2683,7 @@ export class TUI {
         if (profile?.accountUuid) {
           const orgLbl = a => a.orgName || (a.orgUuid ? a.orgUuid.slice(0, 8) : 'org');
           const collisions = this.config.accounts.filter(
-            a => a.accountUuid === entry.accountUuid && !sameIdentity(a, entry)
+            a => !isManagedAccount(a) && a.accountUuid === entry.accountUuid && !sameIdentity(a, entry)
           );
           if (collisions.length > 0) {
             for (const c of collisions) {
@@ -2917,13 +2974,18 @@ export class TUI {
     } else {
     // ── Accounts, or the login/reset panel in their place. The activity pane
     // stays under the panel so action results remain on screen.
+    if (view === 'normal' || view === 'select') {
+      for (const account of this._pendingLoginRows()) {
+        lines.push(`  ${safeLine(account.name, 64)}  pending_login`);
+      }
+    }
     if (view === 'login') {
       const panel = this._loginLines(W);
       lines.push(...panel.lines);
       links = panel.links;
     } else if (view === 'resets') {
       lines.push(...this._resetsLines(W));
-    } else if (this.am.accounts.length === 0) {
+    } else if (this.am.accounts.length === 0 && !this._pendingLoginRows().length) {
       lines.push('');
       // Attach mode cannot add an account, and pointing at a key that does
       // nothing here would be worse than saying only what is known.
