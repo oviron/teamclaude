@@ -73,7 +73,14 @@ test('a pending-only daemon serves status and 503, reload admits the signed-in r
         switchThreshold: 0.9,
         accounts: [],
       };
-      publishManagedAccount(cfg, { externalAccountId: 'published', rampIn: { level: 0 } });
+      publishManagedAccount(cfg, {
+        externalAccountId: 'published', rampIn: { level: 0 },
+        identity: {
+          cliVersion: '2.1.335', ua: 'claude-cli/2.1.335 (external, cli)',
+          anthropicVersion: '2023-06-01', anthropicBetas: ['oauth-2025-04-20'],
+          xApp: 'cli', platform: { os: 'Linux', arch: 'x64' },
+        },
+      });
       return cfg;
     },
   });

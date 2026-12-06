@@ -1,3 +1,4 @@
+import { serverOperationFetch } from './account-egress.js';
 // The organization's spend since a moment, read from Anthropic's Admin API.
 //
 // The authoritative source behind `accounts[].credit` (api-credit.js). It
@@ -90,11 +91,10 @@ export async function fetchOrgSpend({ adminKey, startMs, endMs = null, routing =
 
     let res;
     try {
-      res = await fetchImpl(query.toString(), {
+      res = await serverOperationFetch('orgSpend', query.toString(), {
         headers: { 'x-api-key': adminKey, 'anthropic-version': ADMIN_API_VERSION, accept: 'application/json' },
         signal: AbortSignal.timeout(timeoutMs),
-        routing,
-      });
+      }, routing, fetchImpl);
     } catch (/** @type {any} */ err) {
       return fail('network', null, err?.message || String(err));
     }

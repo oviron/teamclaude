@@ -1,3 +1,4 @@
+import { strictRouteFor } from './account-egress.js';
 // Opt-in background quota probe.
 //
 // DISABLED BY DEFAULT. When enabled (config.quotaProbeSeconds > 0), periodically
@@ -127,7 +128,7 @@ export class Prober {
     this.lastRunStartedAt = Date.now();
     this.nextRunAt = this.intervalMs > 0 ? this.lastRunStartedAt + this.intervalMs : null;
     try {
-      const accounts = this.am.accounts.filter(account =>
+      const accounts = this.am.accounts.filter((/** @type {Record<string, any>} */ account) =>
         this._probeable(account) && (this._isProbeTarget(account) || this._isCodexProbeTarget(account) || this._isBackendTarget(account)));
       await Promise.all(accounts.map(account => this.probeAccount(account)));
     } finally {
@@ -152,12 +153,14 @@ export class Prober {
   }
 
   _isCodexProbeTarget(account) {
+    if (this.am.egressPolicy === 'inference-only') return false;
     return isCodexProbeTarget(account);
   }
 
   /** A third-party backend that publishes a quota of its own. The provider
    * module decides which; nothing in this file knows one by name. */
   _isBackendTarget(account) {
+    if (this.am.egressPolicy === 'inference-only') return false;
     return isBackendProbeTarget(account);
   }
 
@@ -192,7 +195,12 @@ export class Prober {
     return true;
   }
 
+  _route(account) {
+    return this.am.egressPolicy === 'inference-only' ? strictRouteFor(account) : account.routing ?? null;
+  }
+
   async probeAccount(account) {
+    if (this.am.egressPolicy === 'inference-only' && !this._isProbeTarget(account)) return;
     const startedAt = Date.now();
     this._recordAccount(account, { status: 'running', startedAt });
     // A third-party backend has no Anthropic usage to read; it publishes its own
@@ -204,11 +212,11 @@ export class Prober {
       const readOptions = {
         onPayload: (/** @type {any} */ data) => rememberResetReading(account, 'claude', { reset: parseResetStatus(data?.cedar_ember) }),
       };
-      let usage = await this._withTimeout(this.probeFn(account.credential, account.routing ?? null, readOptions));
+      let usage = await this._withTimeout(this.probeFn(account.credential, this._route(account), readOptions));
       if (usage?.status === 401) {
         // Token rejected: force refresh and retry once.
         await this.am.ensureTokenFresh(account.index, true);
-        usage = await this._withTimeout(this.probeFn(account.credential, account.routing ?? null, readOptions));
+        usage = await this._withTimeout(this.probeFn(account.credential, this._route(account), readOptions));
       }
 
       if (!usage || usage.error) {
@@ -257,7 +265,7 @@ export class Prober {
     const now = Date.now();
     if (!missingTier && now - (this.profileReadAt.get(account) ?? -Infinity) < this.profileIntervalMs) return;
     this.profileReadAt.set(account, now);
-    const profile = await this._withTimeout(this.profileFn(account.credential, account.routing ?? null));
+    const profile = await this._withTimeout(this.profileFn(account.credential, this._route(account)));
     if (this._checkRejected(account, profile)) return;
     this.am.applyProfileData(account.index, profile);
   }

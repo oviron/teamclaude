@@ -1,3 +1,4 @@
+import { compileIdentityPolicy } from './account-profile.js';
 import { performance } from 'node:perf_hooks';
 import { createHash } from 'node:crypto';
 import { refreshAccessToken, isTokenExpiringSoon, isTokenExpired, isRefreshRejection, formatMoney } from './oauth.js';
@@ -24,7 +25,7 @@ import { isRefused } from './account-refusal.js';
 import { knownRefreshTokenExpiry, setRefreshTokenExpiry, withFamilyExpiry, expiryAfterReplacement, loginCommandFor } from './refresh-token-expiry.js';
 import { isLongLived } from './long-lived.js';
 import { describeRouting, routingToUrl, isRoutingFailure } from './account-routing.js';
-import { requireAccountRoute, validateAccountRoute, accountRouteVersion } from './account-egress.js';
+import { requireAccountRoute, validateAccountRoute, accountRouteVersion, guardAccountRoute } from './account-egress.js';
 import { decodeManagedAccount, isManagedAccount, isPendingLogin, validateManagedConfig } from './managed-account-config.js';
 import { envVar } from './brand.js';
 import { accountCredit, cycleBounds, emptyCreditState, recordCreditUsage, rollCreditCycle, creditView, exportCreditState, restoreCreditState } from './api-credit.js';
@@ -683,8 +684,14 @@ export { isLongLived };
 // runtime-added accounts without `inFlight`, hanging every request in admit()).
 // `listener` is the server's own address, for the self-routing guard in
 // accountRouting; null when the manager was built without a config.
-/** @param {{ host: string, port: number }|null} [listener] */
+/**
+ * @param {Record<string, any>} acct
+ * @param {number} index
+ * @param {{ host: string, port: number }|null} [listener]
+ * @param {'inference-only'} [policy]
+ */
 function makeAccount(acct, index, listener = null, policy = undefined) {
+  if (policy === 'inference-only') compileIdentityPolicy(acct.identity?.policy);
   const managed = isManagedAccount(acct);
   if (managed) acct = decodeManagedAccount(acct);
   const ownRoute = policy || managed
@@ -765,6 +772,7 @@ function makeAccount(acct, index, listener = null, policy = undefined) {
     // path. See account-routing.js.
     routing: policy || managed ? (ownRoute?.kind === 'proxy' ? ownRoute.proxy : null) : accountRouting(acct, listener),
     accountRoute: ownRoute,
+    strictEgress: policy === 'inference-only',
     routeRevision: acct.routeVersion ?? 0,
     routeVersion: ownRoute && accountRouteVersion(ownRoute, acct.routeVersion),
     identity: managed || policy ? acct.identity : undefined,
@@ -1002,9 +1010,10 @@ export class AccountManager {
    * @param {string} [opts.advisorEligibility]  'strict' (default) or 'prefer'
    * @param {{ host: string, port: number }|null} [opts.listener]  this server's own address, so an accounts[].routing that points back at it is refused (see accountRouting)
    * @param {'inference-only'} [opts.egressPolicy]
+   * @param {import('./egress-guard.js').EgressGuard|null} [opts.egressGuard]
    * @param {(target: import('./managed-account-config.js').ManagedLoginTarget, sent: string, refresh: (opts?: {budgetMs?: number}, route?: import('./account-egress.js').AccountRoute) => Promise<any>) => Promise<any>} [opts.persistManagedRefresh]
    */
-  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, sessionAdvice, preferSoonestWeeklyReset = false, switchOnSessionReset = true, advisorEligibility, listener = null, egressPolicy = undefined, persistManagedRefresh = null } = {}) {
+  constructor(accounts, switchThreshold = 0.98, { refreshFn = refreshAccessToken, codexRefreshFn = refreshCodexToken, refreshCoordinator = (_account, refresh, _info) => refresh(), throttleProbeFloorMs, familyStaleMs, statusStaleMs, forcedRefreshFloorMs = FORCED_REFRESH_FLOOR_MS, routes, ramp, distributeSessions = false, adaptive, sessionTracker, expiryRouting, sessionAdvice, preferSoonestWeeklyReset = false, switchOnSessionReset = true, advisorEligibility, listener = null, egressPolicy = undefined, egressGuard = null, persistManagedRefresh = null } = {}) {
     // How long a just-minted token is trusted against a forced refresh.
     this._forcedRefreshFloorMs = forcedRefreshFloorMs;
     // Injectable for tests (mirrors Prober's probeFn); defaults to the real
@@ -1015,9 +1024,13 @@ export class AccountManager {
     // Kept for accounts added at runtime, which go through the same guard.
     this.listener = listener;
     this.egressPolicy = egressPolicy;
+    this.egressGuard = egressGuard;
     this._persistManagedRefresh = persistManagedRefresh;
     validateManagedConfig({ proxy: { egressPolicy }, accounts }, listener);
     this.accounts = accounts.filter(acct => !isPendingLogin(acct)).map((acct, index) => makeAccount(acct, index, listener, egressPolicy));
+    for (const account of this.accounts) {
+      if (egressGuard && account.accountRoute) guardAccountRoute(account.accountRoute, egressGuard, account.routeVersion ?? undefined);
+    }
     this.currentIndex = 0;
     /** @type {Record<string, any>|null} */
     this._manualAccount = null;
@@ -2105,6 +2118,7 @@ export class AccountManager {
     account.accountRoute = route;
     account.routeRevision = revision ?? account.routeRevision + Number(changed);
     account.routeVersion = accountRouteVersion(route, account.routeRevision);
+    if (this.egressGuard) guardAccountRoute(route, this.egressGuard, account.routeVersion);
   }
 
   /** Public form for the request path, which re-checks after a token refresh.
@@ -7737,6 +7751,7 @@ export class AccountManager {
    */
   async ensureTokenFresh(accountIndex, force = false) {
     const account = this.accounts[accountIndex];
+    if (this.egressPolicy === 'inference-only' && providerOf(account) !== 'anthropic') return;
     // A third-party backend (`upstream` set) carries a DIFFERENT provider's
     // credential; the token endpoint here is Anthropic's, so refreshing would
     // hand that credential to a party it was never issued for. The prober and
@@ -8142,7 +8157,9 @@ export class AccountManager {
       validateManagedConfig({ proxy: { egressPolicy: this.egressPolicy }, accounts: [acctData] }, this.listener);
     }
     if (isPendingLogin(acctData)) return -1;
-    this.accounts.push(makeAccount(acctData, index, this.listener, this.egressPolicy));
+    const account = makeAccount(acctData, index, this.listener, this.egressPolicy);
+    if (this.egressGuard && account.accountRoute) guardAccountRoute(account.accountRoute, this.egressGuard, account.routeVersion ?? undefined);
+    this.accounts.push(account);
     return index;
   }
 

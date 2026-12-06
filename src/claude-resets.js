@@ -1,3 +1,4 @@
+import { serverOperationFetch, strictRouteFor } from './account-egress.js';
 // Banked Claude usage-limit resets: read the grants, spend a chosen one by
 // hand, or spend one at the pool-dry refusal when the operator has armed
 // `autoRedeemResets` — the same switch, moment and per-account exemption as
@@ -187,8 +188,13 @@ export function chooseAutoGrant(status, now = Date.now()) {
 export async function fetchClaudeResetStatus(account, { fetchImpl = proxyFetch, timeoutMs = 10_000 } = {}) {
   if (!account?.credential) return { error: 'no credential' };
   try {
-    const res = await fetchImpl(`${USAGE_URL}&skip_spend=1`, { headers: headers(account), signal: AbortSignal.timeout(timeoutMs), routing: account.routing ?? null });
-    if (!res.ok) return { error: `HTTP ${res.status}`, status: res.status, retryAt: resetRetryAt(res) };
+    const res = await serverOperationFetch('usage', `${USAGE_URL}&skip_spend=1`,
+      { headers: headers(account), signal: AbortSignal.timeout(timeoutMs) },
+      account.strictEgress ? strictRouteFor(account) : account.routing ?? null, fetchImpl);
+    if (!res.ok) {
+      if (account.strictEgress) await res.body?.cancel();
+      return { error: `HTTP ${res.status}`, status: res.status, retryAt: resetRetryAt(res) };
+    }
     const data = await res.json();
     return { reset: parseResetStatus(data?.cedar_ember), usage: { ...normalizeUsagePayload(data), spend: null } };
   } catch (/** @type {any} */ err) {
@@ -208,14 +214,16 @@ export async function claimClaudeReset(account, { grantId, requestId }, { fetchI
   if (!account?.credential || !account?.orgUuid) return { error: 'missing Claude account identity' };
   if (!GRANT_ID.test(grantId) || !/^[A-Za-z0-9_-]{1,64}$/.test(requestId)) return { error: 'malformed grant or request id' };
   try {
-    const res = await fetchImpl(`${RESET_HOST}/api/organizations/${encodeURIComponent(account.orgUuid)}/reset_rate_limits`, {
+    const res = await serverOperationFetch('reset', `${RESET_HOST}/api/organizations/${encodeURIComponent(account.orgUuid)}/reset_rate_limits`, {
       method: 'POST',
       headers: { ...headers(account), 'Content-Type': 'application/json' },
       body: JSON.stringify({ program: CLAUDE_RESET_PROGRAM, grant_id: grantId, request_id: requestId }),
       signal: AbortSignal.timeout(timeoutMs),
-      routing: account.routing ?? null,
-    });
-    if (!res.ok) return { error: `HTTP ${res.status}`, status: res.status };
+    }, account.strictEgress ? strictRouteFor(account) : account.routing ?? null, fetchImpl);
+    if (!res.ok) {
+      if (account.strictEgress) await res.body?.cancel();
+      return { error: `HTTP ${res.status}`, status: res.status };
+    }
     const data = await res.json();
     const result = typeof data?.result === 'string' ? safeLine(data.result, 32) : null;
     const left = Number(data?.resets_left);

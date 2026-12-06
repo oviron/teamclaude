@@ -4,7 +4,7 @@ import { randomBytes, createHash } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import http from 'node:http';
-import { oauthRouteFetch } from './account-egress.js';
+import { serverOperationFetch } from './account-egress.js';
 import { proxyFetch } from './upstream-fetch.js';
 import { envVar } from './brand.js';
 import { creditCount } from './codex-usage.js';
@@ -293,6 +293,7 @@ export function isRefreshRejection(err) {
  * @param {string} [endpoint]
  * @param {import('./account-egress.js').OAuthRoute} [routing]
  * @param {{ budgetMs?: number }} [opts]
+ * @returns {Promise<import('./credential-sync.js').Tokens & {issuedTo?: ReturnType<typeof tokenResponseIdentity>}>}
  */
 export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_ENDPOINT, routing = null, { budgetMs = Infinity } = {}) {
   const maxRetries = 2;
@@ -313,7 +314,7 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
       const left = deadline - Date.now();
       if (left <= 0) throw new Error('Token refresh ran out of time');
 
-      const res = await oauthRouteFetch(endpoint, {
+      const res = await serverOperationFetch('token', endpoint, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -359,7 +360,9 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
 
       const data = await res.json();
       const tokens = tokenPairFromResponse(data, { previousRefreshToken: refreshToken });
-      return routing && 'kind' in routing ? { ...tokens, issuedTo: tokenResponseIdentity(data, true) } : tokens;
+      if (!tokens.refreshToken) throw new Error('Refresh response omitted the refresh token');
+      return { ...tokens, refreshToken: tokens.refreshToken,
+        ...(routing && 'kind' in routing && { issuedTo: tokenResponseIdentity(data, true) }) };
     } catch (err) {
       const isNetworkError = err instanceof Error &&
         (err.name === 'TimeoutError' || err.name === 'AbortError' ||
@@ -373,6 +376,7 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
       throw err;
     }
   }
+  throw new Error('OAuth refresh attempts exhausted');
 }
 
 /**
@@ -484,7 +488,7 @@ export function normalizeProfile(data) {
  */
 export async function fetchProfile(accessToken, routing = null) {
   try {
-    const res = await oauthRouteFetch(PROFILE_URL, {
+    const res = await serverOperationFetch('profile', PROFILE_URL, {
       headers: { 'Authorization': `Bearer ${accessToken}` },
     }, routing);
     if (!res.ok) {
@@ -758,21 +762,20 @@ export function normalizeUsageBucket(bucket) {
  * weekly caps) and sessionListed (whether that enumeration names a session
  * limit), or { error, status } on failure.
  * @param {string} accessToken
- * @param {import('./account-routing.js').RoutingProxy|null} [routing] - the account's own egress proxy
+ * @param {import('./account-egress.js').OAuthRoute} [routing] - the account's own egress proxy
  * @param {{ fetchImpl?: Function, now?: number, onPayload?: (data: any) => void }} [opts] `now` is the clock the
  *   banked-reset expiry is judged against; tests pin it.
  */
 export async function fetchUsage(accessToken, routing = null, { fetchImpl = proxyFetch, now = Date.now(), onPayload } = {}) {
   try {
-    const res = await fetchImpl(USAGE_URL, {
+    const res = await serverOperationFetch('usage', USAGE_URL, {
       headers: {
         'Authorization': `Bearer ${accessToken}`,
         'anthropic-beta': OAUTH_USAGE_BETA,
         'Accept': 'application/json',
         'User-Agent': USAGE_USER_AGENT,
       },
-      routing,
-    });
+    }, routing, fetchImpl);
 
     if (!res.ok) {
       let detail = '';
@@ -981,7 +984,7 @@ function tokenResponseIdentity(data, partial = false) {
  */
 async function exchangeCodeForTokens(code, state, codeVerifier, redirectUri, tokenEndpoint = DEFAULT_TOKEN_ENDPOINT, routing = null, expiresIn = undefined) {
   const requestedAt = Date.now();
-  const tokenRes = await oauthRouteFetch(tokenEndpoint, {
+  const tokenRes = await serverOperationFetch('token', tokenEndpoint, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({

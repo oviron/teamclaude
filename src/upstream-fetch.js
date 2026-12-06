@@ -13,6 +13,7 @@
 
 import http from 'node:http';
 import https from 'node:https';
+import { once } from 'node:events';
 import { ReadableStream } from 'node:stream/web';
 import { tunnelTls } from './sx.js';
 import { proxyForHost, proxyAgent } from './upstream-proxy.js';
@@ -181,9 +182,9 @@ export function upstreamFetch(url, opts = {}, sx = null, useProxy = false) {
  * @param {Record<string, any>} [opts]
  */
 export function proxyFetch(url, opts = {}) {
-  const { headersTimeoutMs, routing, bypassProxy, fleetProxy, ...rest } = opts;
-  if (bypassProxy) return pooledFetch(url, { ...rest, bypassProxy }, resolveHeadersTimeout(headersTimeoutMs));
-  if (routing) return pooledFetch(url, { ...rest, routing }, resolveHeadersTimeout(headersTimeoutMs));
+  const { headersTimeoutMs, routing, bypassProxy, fleetProxy, strictWire, ...rest } = opts;
+  if (bypassProxy) return pooledFetch(url, { ...rest, bypassProxy, strictWire }, resolveHeadersTimeout(headersTimeoutMs));
+  if (routing) return pooledFetch(url, { ...rest, routing, strictWire }, resolveHeadersTimeout(headersTimeoutMs));
   const proxy = fleetProxy === undefined ? proxyForHost(new URL(url).hostname) : fleetProxy;
   if (!proxy) return fetch(url, rest);
   return pooledFetch(url, { ...rest, fleetProxy: proxy }, resolveHeadersTimeout(headersTimeoutMs));
@@ -210,7 +211,7 @@ function pooledFetch(url, opts, timeoutMs) {
     const agent = proxyAgent(proxy, { targetHost: u.hostname, targetPort: port, tls: !isHttp, tlsOptions: opts.tlsOptions || {} });
     return nodeRequest(u, opts, timeoutMs, { transport: isHttp ? http : https, agent });
   }
-  return nodeRequest(u, opts, timeoutMs, { transport: isHttp ? http : https, agent: isHttp ? httpAgent : httpsAgent });
+  return nodeRequest(u, opts, timeoutMs, { transport: isHttp ? http : https, agent: opts.strictWire ? false : isHttp ? httpAgent : httpsAgent });
 }
 
 // Legacy direct path (escape hatch): Node global fetch, driven by our own
@@ -296,6 +297,92 @@ async function nodeRequest(u, opts, timeoutMs, { transport, agent }) {
   } catch (err) { release(); throw err; }
 }
 
+/**
+ * @typedef {{outcome: 'unsent'|'finished'|'maybe_sent', status: number|null, successful: boolean, at: number}} AttemptResult
+ */
+
+/**
+ * A strict attempt owns its response until it is consumed or explicitly
+ * discarded. The terminal hook is awaited before a replacement starts.
+ * @param {import('./types.js').Attempt} attempt
+ * @param {{signal?: AbortSignal, prepare?: () => Promise<(() => void)|void>,
+ *   finish?: (result: AttemptResult) => void|Promise<void>}} hooks
+ */
+export function createAttemptLifecycle(attempt, { signal, prepare, finish }) {
+  const controller = new AbortController();
+  const abort = () => controller.abort(signal?.reason);
+  if (signal?.aborted) abort();
+  else signal?.addEventListener('abort', abort, { once: true });
+  let sent = false;
+  let completed = false;
+  /** @type {number|null} */
+  let status = null;
+  let successful = false;
+  /** @type {Promise<void>|undefined} */
+  let finalized;
+  return {
+    attempt,
+    signal: controller.signal,
+    prepare,
+    /** @param {unknown} error */
+    interrupt(error) { controller.abort(error); },
+    sent() { sent = true; },
+    /** @param {number} code */
+    response(code) { status = code; },
+    /** @param {boolean} success */
+    complete(success) { completed = true; successful = success; },
+    close() {
+      if (!finalized) {
+        signal?.removeEventListener('abort', abort);
+        const outcome = completed ? 'finished' : sent ? 'maybe_sent' : 'unsent';
+        controller.abort();
+        finalized = Promise.resolve().then(() => finish?.({ outcome, status, successful, at: Date.now() }));
+      }
+      return finalized;
+    },
+  };
+}
+
+/**
+ * @param {http.IncomingMessage} res
+ * @param {ReturnType<typeof createAttemptLifecycle>} lifecycle
+ * @param {boolean} [streamRequested]
+ */
+function observeAttemptResponse(res, lifecycle, streamRequested) {
+  const status = res.statusCode ?? 0;
+  lifecycle.response(status);
+  const eventStream = status < 300 && (streamRequested || /^text\/event-stream\b/i.test(res.headers['content-type'] ?? ''));
+  /** @type {'error'|'message_stop'|null} */
+  let terminal = null;
+  let line = '';
+  let oversized = false;
+  if (eventStream) {
+    // Look only at bounded SSE lines. A large tool delta can span arbitrarily
+    // many chunks, but the terminal event is small and independently framed.
+    res.on('data', (/** @type {Buffer} */ chunk) => {
+      for (const piece of chunk.toString('latin1').match(/[^\n]*\n|[^\n]+$/g) ?? []) {
+        if (!oversized && line.length + piece.length <= 2048) line += piece;
+        else oversized = true;
+        if (piece.endsWith('\n')) {
+          if (!oversized && line.startsWith('data:')) {
+            try {
+              const event = JSON.parse(line.slice(5));
+              if (event.type === 'error' || (terminal === null && event.type === 'message_stop')) terminal = event.type;
+            } catch { /* Not a terminal frame. */ }
+          }
+          line = '';
+          oversized = false;
+        }
+      }
+    });
+  }
+  res.once('end', () => {
+    if (res.complete && (!eventStream || terminal)) {
+      lifecycle.complete(status >= 200 && status < 300 && (!eventStream || terminal === 'message_stop'));
+    }
+  });
+}
+
 function sendNodeRequest(u, opts, timeoutMs, { transport, agent }, release) {
   return new Promise((resolve, reject) => {
     const req = transport.request(
@@ -307,7 +394,8 @@ function sendNodeRequest(u, opts, timeoutMs, { transport, agent }, release) {
         res.once('end', finish);
         res.once('close', finish);
         res.once('error', finish);
-        resolve(makeResponse(res));
+        if (opts.lifecycle) observeAttemptResponse(res, opts.lifecycle, opts.streamRequested);
+        resolve(makeResponse(res, opts.strictWire));
       },
     );
     const timer = setTimeout(() => req.destroy(headersTimeoutError(timeoutMs)), timeoutMs);
@@ -325,13 +413,46 @@ function sendNodeRequest(u, opts, timeoutMs, { transport, agent }, release) {
     const cleanupAbort = () => signal?.removeEventListener?.('abort', onAbort);
     // Registered before the aborted check below: a synchronous req.destroy()
     // there must find its error listener in place.
-    req.once('error', (err) => { clearTimeout(timer); cleanupAbort(); release(); reject(err); });
+    /** @type {Promise<void|(() => void)>|undefined} */
+    let preparing;
+    req.once('error', (err) => {
+      clearTimeout(timer);
+      cleanupAbort();
+      release();
+      opts.lifecycle?.interrupt(err);
+      if (preparing) preparing.then(() => reject(err), () => reject(err));
+      else reject(err);
+    });
     if (signal) {
       if (signal.aborted) { clearTimeout(timer); req.destroy(); reject(signal.reason ?? new Error('aborted')); return; }
       signal.addEventListener?.('abort', onAbort, { once: true });
     }
 
     const body = opts.body;
+    if (opts.strictWire) {
+      // Neither ClientRequest construction nor opening TCP/TLS flushes headers.
+      // No pooling is used on this path and each CONNECT agent is single-use.
+      req.once('socket', async (/** @type {import('node:tls').TLSSocket} */ socket) => {
+        try {
+          const ready = socket.encrypted ? 'secureConnect' : 'connect';
+          if (socket.connecting || (socket.encrypted && !socket.authorized)) {
+            await once(socket, ready, { signal: signal ?? undefined });
+          }
+          if (req.destroyed || socket.destroyed) return;
+          preparing = opts.lifecycle?.prepare?.();
+          const recheck = await preparing;
+          if (req.destroyed || socket.destroyed) return;
+          signal?.throwIfAborted();
+          if (typeof recheck === 'function') recheck();
+          opts.checkWrite?.();
+          opts.lifecycle?.sent();
+          req.end(body);
+        } catch (error) {
+          req.destroy(error);
+        }
+      });
+      return;
+    }
     const method = (opts.method || 'GET').toUpperCase();
     if (body == null || method === 'GET' || method === 'HEAD') req.end();
     else if (typeof body === 'string' || Buffer.isBuffer(body) || body instanceof Uint8Array) req.end(Buffer.from(body));
@@ -345,7 +466,7 @@ function sendNodeRequest(u, opts, timeoutMs, { transport, agent }, release) {
 // fires after 'end'), which crashes the process. The `closed` guard makes close
 // idempotent; backpressure via pause/resume so a slow consumer doesn't buffer the
 // whole (possibly minutes-long) stream in memory.
-export function nodeToWeb(res) {
+export function nodeToWeb(res, strict = false) {
   let closed = false;
   const close = (controller) => {
     if (closed) return;
@@ -359,7 +480,12 @@ export function nodeToWeb(res) {
         if (controller.desiredSize != null && controller.desiredSize <= 0) res.pause();
       });
       res.on('end', () => close(controller));
-      res.on('close', () => close(controller));
+      res.on('close', () => {
+        if (strict && !res.complete && !closed) {
+          closed = true;
+          try { controller.error(new Error('Incomplete upstream response')); } catch { /* already closed */ }
+        } else close(controller);
+      });
       res.on('error', (err) => {
         if (closed) return;
         closed = true;
@@ -372,8 +498,8 @@ export function nodeToWeb(res) {
 }
 
 // Wrap a Node IncomingMessage as the subset of a fetch Response that server.js uses.
-function makeResponse(res) {
-  const web = nodeToWeb(res); // single web stream — one consumer either way
+function makeResponse(res, strict = false) {
+  const web = nodeToWeb(res, strict); // single web stream — one consumer either way
   const collect = async () => {
     const chunks = [];
     const reader = web.getReader();

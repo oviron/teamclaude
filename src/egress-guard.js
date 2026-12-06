@@ -1,3 +1,6 @@
+import { isIP } from 'node:net';
+import { strictWireFetch } from './account-egress.js';
+
 // Egress pinning — refuse to spend an account from the wrong exit IP.
 //
 // When a VPN drops mid-session, traffic silently continues from the machine's
@@ -37,6 +40,7 @@ export class EgressGuard {
     this.pollMs = pollMs;
     this._fetch = fetchImpl;
     this.log = log;
+    this._routes = new Map();
     this._ip = null;         // last observed exit IP
     this._checkedAt = 0;     // when it was observed
     this._auto = null;       // the address 'auto' latched onto
@@ -44,6 +48,54 @@ export class EgressGuard {
   }
 
   enabled() { return !!this.pin; }
+
+  /**
+   * @param {import('./account-egress.js').AccountRoute} route
+   * @param {string} version
+   */
+  async checkRoute(route, version) {
+    const cached = this._routes.get(version);
+    if (cached && Date.now() < cached.expiresAt) return cached.result;
+    if (this._routes.size >= 256) this._routes.delete(this._routes.keys().next().value);
+    /** @type {{expiresAt: number, result: Promise<boolean>|null}} */
+    const entry = { expiresAt: Infinity, result: null };
+    this._routes.set(version, entry);
+    entry.result = (async () => {
+      try {
+        const url = new URL(this.checkUrl);
+        if (!['http:', 'https:'].includes(url.protocol) || url.username || url.password || url.hash) return false;
+        const response = await strictWireFetch(url.href, { signal: AbortSignal.timeout(5_000) }, route);
+        if (!response.ok) { await response.body?.cancel(); return false; }
+        const reader = response.body.getReader();
+        let data = '';
+        try {
+          for (;;) {
+            const { done, value } = await reader.read();
+            if (done) break;
+            data += Buffer.from(value).toString('ascii');
+            if (data.length > 64) { await reader.cancel(); return false; }
+          }
+        } finally { reader.releaseLock(); }
+        const ip = data.trim();
+        if (!isIP(ip)) return false;
+        if (this.pin === 'auto' && !this._auto) this._auto = ip;
+        const ok = this.allowed().includes(ip);
+        if (ok) entry.expiresAt = Date.now() + this.ttlMs;
+        return ok;
+      } catch {
+        return false;
+      } finally {
+        if (entry.expiresAt === Infinity && this._routes.get(version) === entry) this._routes.delete(version);
+      }
+    })();
+    return entry.result;
+  }
+
+  /** @param {string} version */
+  routeIsPinned(version) {
+    const until = this._routes.get(version)?.expiresAt;
+    return until !== undefined && until !== Infinity && Date.now() < until;
+  }
 
   /** The addresses considered correct, once known. */
   allowed() {
@@ -132,6 +184,8 @@ export class EgressGuard {
   }
 }
 
+const strictGuards = new WeakMap();
+
 /**
  * Build a guard from config, or null when the feature is not configured.
  *
@@ -140,12 +194,16 @@ export class EgressGuard {
  */
 export function createEgressGuard(config, log) {
   const cfg = config?.egress;
-  if (!cfg?.pin) return null;
-  return new EgressGuard({
+  if (!config || !cfg?.pin) return null;
+  const strict = config.proxy?.egressPolicy === 'inference-only';
+  if (strict && strictGuards.has(config)) return strictGuards.get(config);
+  const guard = new EgressGuard({
     pin: cfg.pin,
     checkUrl: cfg.checkUrl,
     ttlMs: cfg.ttlSeconds != null ? cfg.ttlSeconds * 1000 : undefined,
     holdMs: cfg.holdSeconds != null ? cfg.holdSeconds * 1000 : undefined,
     log,
   });
+  if (strict) strictGuards.set(config, guard);
+  return guard;
 }

@@ -207,7 +207,8 @@ export function createResetActions({ accountManager, claudeRedeemer, codexRedeem
    * @returns {Promise<ResetDetails>}
    */
   async function readFresh(account) {
-    if (!oauthAccount(account) || inferenceOnly(account)) return detailsFor(account, null, null);
+    if (!oauthAccount(account) || inferenceOnly(account) ||
+        (accountManager.egressPolicy === 'inference-only' && providerOf(account) === 'codex')) return detailsFor(account, null, null);
     const read = providerOf(account) === 'codex'
       ? await codexRedeemer.readDetails(account)
       : await claudeRedeemer.readStatus(account);
@@ -270,6 +271,9 @@ export function createResetActions({ accountManager, claudeRedeemer, codexRedeem
     const name = safeLine(account?.name || 'unknown account', 64);
     /** @param {string} reason @returns {ManualRedeemResult} */
     const decline = reason => ({ redeemed: false, uncertain: false, message: `Manual reset on "${name}": ${safeLine(reason, 240)}` });
+    if (accountManager.egressPolicy === 'inference-only' && providerOf(account) === 'codex') {
+      return decline('Codex resets are disabled by inference-only policy');
+    }
     if (!listed(account)) return decline('account is no longer listed');
     const blocked = accountBlock(account);
     if (blocked) return decline(blocked);
@@ -308,7 +312,17 @@ export function createResetActions({ accountManager, claudeRedeemer, codexRedeem
       // Asked again next to the claim: the refresh and the read above are where
       // a removal (CLI, MCP, a reload) lands, and the claim cannot be undone.
       if (!listed(account)) return decline('account is no longer listed');
-      const result = await redeemer.redeemGrant(account, grantId, { manual: true });
+      const strict = accountManager.egressPolicy === 'inference-only';
+      if (strict) {
+        account.inferenceResetPending = true;
+        account.inferenceQuotaEpoch = (account.inferenceQuotaEpoch ?? 0) + 1;
+      }
+      let result;
+      try {
+        result = await redeemer.redeemGrant(account, grantId, { manual: true });
+      } finally {
+        if (strict) account.inferenceResetPending = false;
+      }
       const verdict = 'result' in result ? result.result : 'code' in result ? result.code : null;
       return {
         redeemed: result.redeemed, uncertain: result.uncertain === true,

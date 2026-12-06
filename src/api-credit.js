@@ -1,3 +1,4 @@
+import { strictRouteFor } from './account-egress.js';
 // Prepaid API credit on an Anthropic API-key account (`accounts[].credit`).
 //
 // The Tok/Req bars an API-key row draws are per-minute rate-limit headroom, not
@@ -496,7 +497,7 @@ export class CreditMonitor {
     try {
       const startedAt = Date.now();
       const { start, end } = cycleBounds(cfg.anchorDay, startedAt);
-      const result = await this.fetchSpend({ adminKey: cfg.adminKey, startMs: start, endMs: end, routing: account.routing ?? null, timeoutMs: this.timeoutMs })
+      const result = await this.fetchSpend({ adminKey: cfg.adminKey, startMs: start, endMs: end, routing: account.strictEgress ? strictRouteFor(account) : account.routing ?? null, timeoutMs: this.timeoutMs })
         .catch((/** @type {any} */ err) => /** @type {import('./anthropic-cost-report.js').SpendFailure} */ ({ ok: false, kind: 'network', status: null, message: err?.message || String(err) }));
       // A reload that replaced the key (or removed the setting) while this read
       // was out owns the state now.

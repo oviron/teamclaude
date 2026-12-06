@@ -169,6 +169,7 @@ function upstreamHostOf(config) {
 
 /** Every host the MITM leaf must be valid for, given this config. */
 export function mitmHosts(config) {
+  if (config?.proxy?.egressPolicy === 'inference-only') return [upstreamHostOf(config)];
   return [...new Set([upstreamHostOf(config), ...interceptHostsFor(config?.accounts || [])])];
 }
 
@@ -247,7 +248,7 @@ export function upgradeUpstreamFor(hostHeader, config, upstream) {
  * Build a `connect` event handler implementing the terminating MITM described at
  * the top of this file.
  * @param {Object} opts
- * @param {Object} opts.config
+ * @param {Record<string, any>} opts.config
  * @param {import('./account-manager.js').AccountManager} opts.accountManager
  * @param {() => Promise<{ key: string, cert: string }>} opts.ensureLeaf  current leaf PEMs. Once a
  *   call resolves, every later call resolves to the same leaf: each terminating server keeps the
@@ -272,6 +273,9 @@ export function upgradeUpstreamFor(hostHeader, config, upstream) {
  */
 export function createConnectHandler({ config, accountManager, ensureLeaf, leafHosts = null, logDir = null, hooks = {}, log = () => {}, sx = null, egress = null, clientUsage = null, dimensionUsage = null, drain = null, usageStore = undefined, limiter = undefined }) {
   const upstream = config.upstream || 'https://api.anthropic.com';
+  const strict = config.proxy?.egressPolicy === 'inference-only';
+  const strictTarget = strict ? new URL(upstream) : null;
+  const strictHost = strictTarget?.hostname.replace(/^\[|\]$/g, '');
   const holdMs = (config.holdSeconds || 0) * 1000;
   // Host and reason pairs already reported as tunnelled for want of a leaf
   // that names the host: once per host for a leaf that does not, and once per
@@ -295,12 +299,18 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
   // client), for the same reason. The map is bounded by accounts × client keys,
   // both operator-controlled.
   const serverPromises = new Map();
-  const getServer = (pin = '', client = null) => {
-    const mapKey = `${pin}\u0000${client || ''}`;
+  /** @param {string} [pin] @param {string|null} [client] @param {string|null} [connectAuthority] */
+  const getServer = (pin = '', client = null, connectAuthority = null) => {
+    const mapKey = `${pin}\u0000${client || ''}\u0000${connectAuthority || ''}`;
     let p = serverPromises.get(mapKey);
     if (p) return p;
     p = (async () => {
     const { key, cert } = await ensureLeaf();
+    if (strictHost) {
+      const leaf = new X509Certificate(cert);
+      const named = net.isIP(strictHost) ? leaf.checkIP(strictHost) : leafDnsNames(leaf).includes(strictHost);
+      if (!named) throw new Error('MITM certificate does not cover the inference host');
+    }
     // ALPN. Remote Control's real-time channel is a WebSocket, and a WebSocket
     // over HTTP/2 needs RFC 8441 extended CONNECT, which Node does not offer
     // here — so a client that negotiates h2 has no way to open one and the
@@ -332,7 +342,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
     // Node 24.6 adds this buffer when an HTTP/1 response finishes, but its
     // HTTP/2 server leaves it undefined; timeout + undefined would be NaN.
     /** @type {any} */ (srv).keepAliveTimeoutBuffer ??= 1_000;
-    srv.on('request', createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, egress, clientUsage, forcedClient: client, dimensionUsage, drain, usageStore, limiter }));
+    srv.on('request', createProxyRequestListener({ accountManager, upstream, logDir, hooks, sx, holdMs, config, forcedPin: pin || null, connectAuthority, egress, clientUsage, forcedClient: client, dimensionUsage, drain, usageStore, limiter }));
     // Remote Control's real-time channel is a WebSocket (Upgrade handshake),
     // which never fires 'request' — only 'upgrade', with a raw socket instead
     // of a response object (h1-only; falls back to blind h2 passthrough is not
@@ -340,6 +350,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
     // Guarded for the same reason the listener in server.js is: an uncaught
     // throw here exits the process (#340).
     srv.on('upgrade', (req, socket, head) => {
+      if (strict) { refuseRaw(socket, '403 Forbidden'); return; }
       try {
         const target = upgradeUpstreamFor(req.headers.host, config, upstream);
         if (!target) {
@@ -377,12 +388,28 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
     if (!http1Only) {
       srv.on('stream', (stream, headers) => {
         if (headers[':method'] === 'CONNECT' || headers[':protocol']) {
+          if (strict) {
+            // CONNECT is answered by the compatibility handler below.
+            if (headers[':method'] !== 'CONNECT') stream.close(http2.constants.NGHTTP2_REFUSED_STREAM);
+            return;
+          }
           log('[TeamClaude] A client tried to open a WebSocket over HTTP/2, which this proxy cannot relay. '
             + 'Remote Control will appear connected and silently deliver nothing. '
             + 'Set "mitm": { "http1Only": true } in the config to force HTTP/1.1 (see #164).');
         }
       });
     }
+    if (strict) srv.on('connect', (req, peer) => {
+      // The HTTP/2 compatibility event supplies a response. Writing a raw
+      // HTTP/1 status line to it would implicitly accept the tunnel with 200.
+      if (req.httpVersionMajor === 2) {
+        const response = /** @type {http2.Http2ServerResponse} */ (peer);
+        response.writeHead(403);
+        response.end();
+      } else {
+        refuseRaw(peer, '403 Forbidden');
+      }
+    });
     srv.on('sessionError', (e) => log(`[TeamClaude] MITM session error: ${e.message}`));
     srv.on('clientError', (e, sock) => { try { sock.destroy(); } catch { /* already gone */ } });
     return srv;
@@ -422,12 +449,21 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
       return;
     }
     const { host, port } = authority;
-    const mode = hostMode(host, config);
+    const mode = strictTarget
+      ? (host === TEST_HOST ? 'test' : host === strictHost && port === Number(strictTarget.port || (strictTarget.protocol === 'https:' ? 443 : 80)) ? 'rewrite' : 'tunnel')
+      : hostMode(host, config);
+    const expectedAuthority = host.includes(':') ? `[${host}]:${port}` : `${host}:${port}`;
+    const canonicalTarget = req.url === expectedAuthority || (port === 443 && req.url === host);
+    if (strict && (!canonicalTarget || mode === 'tunnel' || (mode === 'test' && port !== 443))) {
+      refuseRaw(clientSocket, '403 Forbidden');
+      return;
+    }
 
     // A blind tunnel: every host hostMode does not claim, and a claimed one the
     // presented leaf does not name (see the rewrite path below). `onEstablished`
     // runs once the destination policy has passed and the dial is up.
     const tunnel = (/** @type {(() => void)|null} */ onEstablished = null) => {
+      if (strict) { refuseRaw(clientSocket, '403 Forbidden'); return; }
       // Destination policy (see forward-target.js): a tunnel may not reach
       // this machine's loopback, the unspecified address, or link-local — that
       // is how a remote client with only a low-trust key would reach our own
@@ -528,7 +564,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
       return;
     }
 
-    const intercept = () => getServer(pin || '', auth.client).then((srv) => {
+    const intercept = () => getServer(pin || '', auth.client, strict ? expectedAuthority : null).then((srv) => {
       reply200Raw(clientSocket);
       if (head && head.length) clientSocket.unshift(head);
       srv.emit('connection', clientSocket);
@@ -561,7 +597,7 @@ export function createConnectHandler({ config, accountManager, ensureLeaf, leafH
     // even when that reload removes every account of the provider; the next
     // one is tunnelled, since the host is no longer intercepted. Decided
     // before a terminating server is built, too, so a refusal builds none.
-    if (leafHosts && !leafHosts.includes(host)) {
+    if (!strict && leafHosts && !leafHosts.includes(host)) {
       const provider = providerForHost(host);
       const pinWantsPool = pins.some((i) => {
         const account = accountManager.accounts[i];
