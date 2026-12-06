@@ -126,3 +126,19 @@ test('an ambiguous managed name is refused before reading an import file', async
   assert.doesNotMatch(result.stderr, /invalid-input/);
   assert.deepEqual(await read(), disk);
 });
+
+test('strict CLI routing refuses malformed and self routes before a config write', async t => {
+  const { entry, path, read, run } = await cliFixture(t);
+  const config = await read();
+  config.proxy = { port: 3456, egressPolicy: 'inference-only' };
+  await writeFile(path, JSON.stringify(config));
+  for (const [routing, error] of [
+    ['https://proxy.example.test:3128', /unsupported routing protocol/i],
+    ['http://127.0.0.1:3456', /this server's own address/],
+  ]) {
+    const result = await run(['routing', entry.name, routing, '--no-check']);
+    assert.equal(result.status, 1, result.stdout);
+    assert.match(result.stderr, error);
+    assert.deepEqual(await read(), config);
+  }
+});

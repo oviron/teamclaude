@@ -108,7 +108,7 @@ export function validateManagedConfig(config, listener = localListener(config)) 
         !nonblank(row.name) || !nonblank(row.externalAccountId)) throw new Error('Invalid managed account row');
     if (externalIds.has(row.externalAccountId)) throw new Error('Duplicate externalAccountId');
     externalIds.add(row.externalAccountId);
-    if (row.id != null && (!nonblank(row.id) || ids.has(row.id) || config.accounts.filter(a => a?.id === row.id).length !== 1)) {
+    if (row.id != null && (!nonblank(row.id) || ids.has(row.id) || config.accounts.filter((/** @type {Row} */ a) => a?.id === row.id).length !== 1)) {
       throw new Error('Duplicate or invalid managed account id');
     }
     ids.add(row.id);
@@ -133,7 +133,7 @@ export function validateManagedConfig(config, listener = localListener(config)) 
     }
     if (binding) {
       const key = managedScope(binding);
-      if (scopes.has(key) || config.accounts.some(a => a && !isManagedAccount(a) && ownsBinding(a, binding))) {
+      if (scopes.has(key) || config.accounts.some((/** @type {Row} */ a) => a && !isManagedAccount(a) && ownsBinding(a, binding))) {
         throw new Error('Managed provider pair is already assigned');
       }
       scopes.add(key);
@@ -190,7 +190,7 @@ export function snapshotManagedTarget(config, row) {
 
 /** @param {Row} config @param {ManagedLoginTarget} target */
 export function requireManagedTarget(config, target) {
-  const row = config.accounts.find(a => a?.id === target.id && isManagedAccount(a));
+  const row = config.accounts.find((/** @type {Row} */ a) => a?.id === target.id && isManagedAccount(a));
   const live = row && snapshotManagedTarget(config, row);
   if (!live || live.externalAccountId !== target.externalAccountId ||
       live.credentialsVersion !== target.credentialsVersion || live.routeVersion !== target.routeVersion ||
@@ -216,7 +216,7 @@ export function confirmManagedBinding(issuedTo, profile) {
 export function commitManagedCredentials(config, target, binding, tokens) {
   const row = requireManagedTarget(config, target);
   if (target.providerBinding && !sameBinding(binding, target.providerBinding)) throw new Error('OAuth account or organization does not match the selected account');
-  if (config.accounts.some(a => a && a.id !== target.id && ownsBinding(a, binding))) throw new Error('OAuth account and organization are already assigned');
+  if (config.accounts.some((/** @type {Row} */ a) => a && a.id !== target.id && ownsBinding(a, binding))) throw new Error('OAuth account and organization are already assigned');
   if (!nonblank(tokens.accessToken)) throw new Error('OAuth credential has no access token');
   mirrorManagedCredentials(row, { ...tokens, providerBinding: binding, credentialsVersion: target.credentialsVersion + 1 });
   delete row.importFrom;
@@ -242,7 +242,7 @@ export function publishManagedAccount(config, publication) {
   validateManagedConfig(config);
   const { externalAccountId, name = externalAccountId, identity, routing, rampIn } = publication;
   if (!nonblank(externalAccountId)) throw new Error('Missing externalAccountId');
-  const index = (config.accounts ??= []).findIndex(a => a?.externalAccountId === externalAccountId);
+  const index = (config.accounts ??= []).findIndex((/** @type {Row} */ a) => a?.externalAccountId === externalAccountId);
   const previous = config.accounts[index];
   const row = previous ? { ...previous } : { id: mintAccountId(), type: 'oauth', name, externalAccountId, accountUuid: externalAccountId };
   if (identity === undefined) delete row.identity;

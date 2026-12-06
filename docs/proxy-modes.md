@@ -2,6 +2,37 @@
 
 Two independent things, both about how the traffic physically travels: how `claude` reaches TeamClaude, and how TeamClaude reaches Anthropic.
 
+## Inference-only egress
+
+Set `proxy.egressPolicy` to `"inference-only"` and restart the proxy. The
+client-facing upstream endpoints are `POST /v1/messages` and
+`POST /v1/messages/count_tokens`, with `?beta=true` when the selected profile
+supports it. Requests must use a supported authority and canonical path.
+The proxy builds a schema-checked inference payload and applies the serving
+account's [identity profile](configuration.md#identity-profiles). Client
+credentials and client identity values are excluded from the upstream request.
+
+HTTP forward relays, client OAuth exchange, streaming passthrough, fallback
+to a client credential and protocol upgrades are disabled. The proxy also
+answers client telemetry under `/api/event_logging/` locally with `200 {}`,
+regardless of the event logging setting. A CONNECT is allowed for the local
+test host or to terminate TLS for a supported inference destination. Other
+hosts, certificate failures and inner HTTP/2 CONNECT requests are refused
+locally. A terminated connection uses the same inference schema and checks
+as the reverse proxy.
+
+Server-owned OAuth, profile, usage and supported quota and cost operations
+use separate endpoint checks and the [account egress route](routing.md#account-egress-routes).
+In this mode, `teamclaude api` permits bodyless reads of
+`/api/oauth/profile`, `/api/oauth/usage` and `/api/oauth/claude_cli/roles`.
+callback.net credential sync, sx.org provisioning, scheduled inference and
+automatic update checks are disabled. An enabled egress IP check uses the
+account route without client data or credentials. The policy covers
+TeamClaude traffic. A launched client and the browser opened for OAuth have
+their own network connections.
+
+The other examples on this page show legacy egress unless stated otherwise.
+
 ## MITM proxy mode (default)
 
 The plain reverse-proxy only intercepts what `ANTHROPIC_BASE_URL` covers. Some Claude Code features (e.g. the **Claude Design MCP**) use a **hardcoded** `https://api.anthropic.com` URL that ignores that variable, so they bypass the proxy. MITM proxy mode captures those too, which is why it's the default for `teamclaude run` (and the shell alias):

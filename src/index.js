@@ -502,7 +502,7 @@ async function serverCommand() {
       // A refresh retains the binding of the grant. If the endpoint supplies
       // any identity evidence, it must agree with that binding.
       const binding = confirmManagedBinding(target.providerBinding, tokens.issuedTo);
-      await atomicConfigUpdate(disk => {
+      await atomicConfigUpdate((/** @type {Record<string, any>} */ disk) => {
         if (requireManagedTarget(disk, snapshot).refreshToken !== sent) throw new Error('Managed refresh token changed; reload the config');
         commitManagedCredentials(disk, snapshot, binding, tokens);
       });
@@ -516,9 +516,9 @@ async function serverCommand() {
     accounts: () => accountManager.accounts,
     onError: rampInError,
   }) : null;
-  if (rampIn) {
+  if (rampIn && journalPath) {
     const initialize = args.includes('--initialize-ramp-in');
-    if (initialize || config.accounts.some(row => isManagedAccount(row) && row.rampIn !== undefined) ||
+    if (initialize || config.accounts.some((/** @type {Record<string, any>} */ row) => isManagedAccount(row) && row.rampIn !== undefined) ||
         existsSync(journalPath) || existsSync(journalPath + '.initialized')) {
       await rampIn.restore(initialize).catch(rampInError);
     }
@@ -643,7 +643,7 @@ async function serverCommand() {
     const account = accountManager.accounts[idx];
     if (!account) return;
     if (isManagedAccount(account)) {
-      const row = config.accounts.find(a => a.id === account.id);
+      const row = config.accounts.find((/** @type {Record<string, any>} */ a) => a.id === account.id);
       if (row && (row.credentialsVersion ?? 0) < account.credentialsVersion) {
         mirrorManagedCredentials(row, { ...newTokens, providerBinding: account.providerBinding, credentialsVersion: account.credentialsVersion });
       }
@@ -924,9 +924,9 @@ async function serverCommand() {
   };
 
   const saveAccountRouting = async (/** @type {string} */ id, /** @type {string|null} */ value) => {
-    await atomicConfigUpdate(disk => {
+    await atomicConfigUpdate((/** @type {Record<string, any>} */ disk) => {
       if (disk.proxy?.egressPolicy !== config.proxy?.egressPolicy) throw new Error('Changing proxy.egressPolicy requires a restart');
-      const row = disk.accounts.find(a => a?.id === id);
+      const row = disk.accounts.find((/** @type {Record<string, any>} */ a) => a?.id === id);
       if (!row) throw new Error('Account changed while editing its route');
       requireAccountRoute(value, { listener: localListener(config), policy: config.proxy?.egressPolicy });
       row.routing = value;
@@ -997,6 +997,7 @@ async function serverCommand() {
       saveAccountRouting,
       importManagedAccount: async id => {
         const target = await chooseManagedTarget(null, id);
+        if (!target) throw new Error('Managed account is no longer configured');
         const creds = await importCredentials(target.importFrom || '~/.claude/.credentials.json');
         const outcome = await saveManagedSignIn(target, creds, { daemon: true, notify: false });
         await reloadAccounts();
@@ -1159,7 +1160,7 @@ async function serverCommand() {
     // blocklist editor shows up in `status` immediately, the same way the
     // per-request gate in server.js picks it up.
     ...(config.accounts.some(isPendingLogin) && {
-      pendingAccounts: config.accounts.filter(isPendingLogin).map(({ id, name }) => ({ id, name, status: 'pending_login' })),
+      pendingAccounts: config.accounts.filter(isPendingLogin).map((/** @type {Record<string, any>} */ { id, name }) => ({ id, name, status: 'pending_login' })),
     }),
     blockedModels: [...(config.blockedModels || [])],
     // `compactBeforeSwitch` as the request path resolves it, read off the same
@@ -1438,7 +1439,7 @@ async function chooseManagedTarget(name, id = null, org = null) {
   const config = await loadConfigEnsuringIds({ applyProxy: false });
   if (!config) return null;
   const candidates = id
-    ? config.accounts.filter(a => a?.id === id)
+    ? config.accounts.filter((/** @type {Record<string, any>} */ a) => a?.id === id)
     : matchAccounts(config.accounts.filter(Boolean).map(decodeManagedAccount), name, org);
   if (!candidates.some(isManagedAccount)) {
     if (id) throw new Error('Managed account is no longer configured');
@@ -1474,12 +1475,12 @@ async function saveManagedSignIn(target, tokens, { daemon = false, notify = true
         requireManagedTarget(disk, target);
         const listener = localListener(disk);
         const host = listener?.host === '0.0.0.0' ? '127.0.0.1' : listener?.host === '::' ? '::1' : listener?.host;
-        if (!daemon && listener && disk.accounts.some(a => a?.refreshToken === tokens.refreshToken) &&
+        if (!daemon && listener && disk.accounts.some((/** @type {Record<string, any>} */ a) => a?.refreshToken === tokens.refreshToken) &&
             await isProxyUp(listener.port, 600, host)) {
           throw new Error('The running proxy owns this refresh token; import a fresh credential or stop the proxy first');
         }
         // A file can contain a refresh token already held by a different row.
-        if (disk.accounts.some(a => a?.id !== target.id && a?.refreshToken === tokens.refreshToken)) {
+        if (disk.accounts.some((/** @type {Record<string, any>} */ a) => a?.id !== target.id && a?.refreshToken === tokens.refreshToken)) {
           throw new Error('This refresh token is already assigned');
         }
         return withFamilyExpiry(tokens, await refreshAccessToken(tokens.refreshToken, undefined, target.route));
@@ -1489,8 +1490,8 @@ async function saveManagedSignIn(target, tokens, { daemon = false, notify = true
     if (profile?.status === 401 || profile?.code === 'TEAMCLAUDE_OAUTH_REDIRECT') throw new Error('Could not verify the OAuth credential');
     const binding = confirmManagedBinding(creds.issuedTo, profile);
     confirmManagedBinding(binding, claimed);
-    let name;
-    const saved = await atomicConfigUpdate(disk => {
+    let name = '';
+    const saved = await atomicConfigUpdate((/** @type {Record<string, any>} */ disk) => {
       name = commitManagedCredentials(disk, target, binding, creds).name;
     });
     return { saved, name };
@@ -1596,7 +1597,7 @@ function refuseApiKeyName(config) {
  * @returns {{ given: boolean, routing: import('./account-routing.js').RoutingProxy|null }}
  * `given` is false when the flag is absent; given with a null routing is `none`.
  */
-function routingFlag(config) {
+function routingFlag(/** @type {Record<string, any>} */ config) {
   // Both spellings, and a flag with nothing after it is an error rather than
   // an absent flag. Every other option here can afford to be ignored when it
   // is mistyped; this one cannot, because what happens instead is the sign-in
@@ -3783,8 +3784,8 @@ async function routingCommand() {
   const value = args[2] && !args[2].startsWith('--') ? args[2] : null;
 
   const upstreamUrl = upstreamFor(account, config.upstream);
-  const targetOnDisk = disk => {
-    const row = disk.accounts.find(a => a?.id === account.id && a.externalAccountId === account.externalAccountId);
+  const targetOnDisk = (/** @type {Record<string, any>} */ disk) => {
+    const row = disk.accounts.find((/** @type {Record<string, any>} */ a) => a?.id === account.id && a.externalAccountId === account.externalAccountId);
     if (!row) throw new ConfigOpError('Account changed while editing its route');
     return row;
   };
@@ -4209,11 +4210,11 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
     // Deduplicate by account+org identity (same email in a different org is a
     // distinct account), then by name — but only where the name is not standing in
     // for a different account+org, which is exactly the multi-org case below.
-    const managedMatch = config.accounts.find(a => isManagedAccount(a) &&
+    const managedMatch = config.accounts.find((/** @type {Record<string, any>} */ a) => isManagedAccount(a) &&
       (a.name === account.name || (a.providerBinding?.accountUuid === account.accountUuid &&
         a.providerBinding?.orgUuid === account.orgUuid)));
     if (managedMatch) throw new ConfigOpError('Select the managed account explicitly before signing in');
-    let idx = findUpsertTarget(config.accounts.map(a => isManagedAccount(a) ? null : a), account);
+    let idx = findUpsertTarget(config.accounts.map((/** @type {Record<string, any>} */ a) => isManagedAccount(a) ? null : a), account);
     if (renew != null) {
       // Checked against this fresh read, so an entry renamed or removed since
       // the sign-in started is not written to under its old name.
@@ -4253,7 +4254,7 @@ async function upsertOAuthAccount(name, creds, source = 'unknown', routing = nul
       // email name would collide — disambiguate both with " (org)".
       if (!userNamed && account.accountUuid) {
         const collisions = config.accounts.filter(
-          a => !isManagedAccount(a) && a.accountUuid === account.accountUuid && !sameIdentity(a, account)
+          (/** @type {Record<string, any>} */ a) => !isManagedAccount(a) && a.accountUuid === account.accountUuid && !sameIdentity(a, account)
         );
         if (collisions.length > 0) {
           for (const c of collisions) {

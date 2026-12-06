@@ -71,7 +71,7 @@ export class Prober {
   // `config` is the SHARED config object, not a snapshot: `probeDisabledAccounts`
   // is read off it per cycle, so a TUI toggle or a reload applies on the next
   // probe without a reschedule.
-  constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, codexProbeFn = fetchCodexUsage, profileFn = null, profileIntervalMs = PROFILE_RECHECK_MS, backendFn = fetchBackendQuota, timeoutMs = 10_000, config = null, log = (/** @type {string} */ line) => console.log(line) } = {}) {
+  constructor(accountManager, { intervalMs = 0, probeFn = fetchUsage, codexProbeFn = fetchCodexUsage, profileFn = /** @type {typeof import('./oauth.js').fetchProfile|null} */ (null), profileIntervalMs = PROFILE_RECHECK_MS, backendFn = fetchBackendQuota, timeoutMs = 10_000, config = null, log = (/** @type {string} */ line) => console.log(line) } = {}) {
     this.am = accountManager;
     /** @type {{ probeDisabledAccounts?: boolean } | null} */
     this.config = config;

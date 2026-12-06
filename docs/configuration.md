@@ -10,9 +10,18 @@ That file is small for a typical fleet, but it is no longer trivially small: usa
 
 At the 500-value cap that means a file of a few MiB when every value is genuinely active at once (the file is pretty-printed, so that is bytes on disk), and on the order of a hundred KiB when the values churn — one busy day each — or when only the lifetime rows remain. The write is synchronous: serialising the all-active case costs tens of milliseconds before the `fsync`, once a minute. A fleet with a handful of client keys is unaffected either way, but a deployment pointing a high-cardinality dimension at this on slow storage should know the shape of it.
 
-While the config is being rewritten — by the server rotating a refresh token, by a CLI command that saves, or by any other client — the writer holds `teamclaude.json.lock` next to it: a file containing `{"pid":<pid>,"at":<ms epoch>}`. It is an advisory lock so that separate writers wait for one another instead of overwriting each other's edit (a lost write here was typically a freshly rotated refresh token, which cost a re-login). It exists for milliseconds; a lock older than 10 s or whose pid is gone is treated as stale and removed by the next writer (one waiter at a time, under a short-lived `teamclaude.json.lock.steal` file, so a slower waiter does not remove the fresh lock a faster one just took; this narrows the race rather than closing it, and holds only among writers that honour that file), and a writer that cannot get it within 2 s (`TEAMCLAUDE_CONFIG_LOCK_WAIT_MS`) proceeds anyway, with one warning in the log, rather than hang. It is safe to delete by hand if one is left behind.
+Config writes use the [shared config lock](accounts.md#config-writes-from-other-tools).
+A writer that cannot acquire it within the configured wait budget aborts the write.
+The default is 2 seconds and can be set with `TEAMCLAUDE_CONFIG_LOCK_WAIT_MS`.
+Keep the [staged admission journal and marker](quota.md#journal-recovery)
+when managing the other state files.
 
 ## Format
+
+[`config.example.json`](../config.example.json) shows a pending managed row in
+inference-only mode. For staged admission, initialize the journal and supply
+confirmed `rampInBounds` before serving traffic. The example below uses
+legacy egress.
 
 ```json
 {
@@ -44,6 +53,7 @@ While the config is being rewritten — by the server rotating a refresh token, 
 | Field | Description |
 | --- | --- |
 | `proxy.port` | Local port the proxy listens on |
+| `proxy.egressPolicy` | Set to `"inference-only"` to apply the [inference-only egress policy](proxy-modes.md#inference-only-egress). Omit the key for legacy egress. Other values are invalid. Adding or removing it requires a full restart. Reload returns HTTP 409 with `code: "restart_required"` before applying any changes |
 | `proxy.maxBodyBytes` | Maximum buffered request body size in bytes, per request. Defaults to 64 MiB (`67108864`); a larger body receives HTTP 413. Long-running coding sessions containing many screenshots can exceed the default. Set to `0` to disable the limit. The proxy buffers bodies for retries, so raising or disabling the limit can increase memory use: concurrent requests each hold a body, and rewrites can require another copy. For a 256 MiB limit, set `"proxy": { "maxBodyBytes": 268435456 }` alongside your other proxy settings |
 | `proxy.host` | Interface to bind. Defaults to `127.0.0.1` (localhost only). Set to `0.0.0.0` (or override with env `TEAMCLAUDE_HOST`) to accept off-box clients — in which case **set `proxy.apiKey`**, since remote clients must present it (via `x-api-key`, or `Proxy-Authorization` for CONNECT/HTTPS-proxy usage); loopback is exempt unless `proxy.trustLoopback` is `false` |
 | `proxy.apiKey` | API key clients use to authenticate with the proxy (required for any non-loopback client; the proxy injects real account tokens, so an unauthenticated open port would leak them) |
@@ -97,7 +107,7 @@ While the config is being rewritten — by the server rotating a refresh token, 
 | `autoRedeemMinDaysToReset` | With `autoRedeemResets` on, never auto-redeem a Codex account whose natural weekly reset is closer than this many days. A Codex reset credit restarts the 7-day timer when it is redeemed, so a credit spent T days before the natural reset buys T/7 of a week. An account whose reset time is unknown is skipped too. A positive number of days; **`0` by default** (off), and any other value is off, and is named in the log at start and at each reload. A value of 7 or more cannot be met on a 7-day weekly window, since an account that has used one up is always less than 7 days from its reset, so it stops every automatic redemption on such a window; the usage parser also reads a window of up to 7.7 days as weekly, and on one of those a value from 7 to 7.5 can pass. It is kept as written and logged the same way. Applied live on reload. Codex only. See [the spending strategy](accounts.md#the-spending-strategy) |
 | `autoRedeemMaxShare` | With `autoRedeemResets` on, auto-redeem at most this share (rounded up; `0.5` of three allows two) of the armed Codex accounts whose natural weekly resets fall on the same UTC calendar day (disabled and cordoned ones, and ones waiting for a sign-in, are not counted), most-exhausted first, so the rest keep their place in the week. A fraction strictly between 0 and 1; **`1` by default** (off), and any other value is off, and is named in the log at start and at each reload. Applied live on reload. Codex only. See [the spending strategy](accounts.md#the-spending-strategy) |
 | `autoRedeemMaxPerDay` | With `autoRedeemResets` on, at most this many automatic Codex redemptions per rolling 24 hours, across all Codex accounts. A redemption made by hand from the TUI is not counted and not stopped. The six-hour hold after each redemption this cap counts already keeps those to 4 in any 24 hours, so a value of 4 or more never stops one. A consume whose answer was lost arms only a 30-minute hold and is not counted until a retry reads its answer, so it does not use up any of this cap. A whole number; **`0` by default** (off), and any other value is off, and is named in the log at start and at each reload. Applied live on reload. Codex only. See [the spending strategy](accounts.md#the-spending-strategy) |
-| `upstreamProxy` | Outbound HTTP proxy for **everything TeamClaude sends to Anthropic** — request forwarding, OAuth login, token refresh, profile and usage. `"http://user:pass@host:3128"`, or just `"host:3128"`. `false` disables it *and* ignores the environment. Unset = use `HTTPS_PROXY`/`ALL_PROXY` if present. A value addressing TeamClaude's own listener is ignored (it would proxy the server through itself). TUI settings screen: **Upstream proxy**. See [Upstream proxy](proxy-modes.md#upstream-proxy) |
+| `upstreamProxy` | Fleet HTTP proxy for accounts that inherit egress — request forwarding, OAuth login, token refresh, profile and usage. `"http://user:pass@host:3128"`, or just `"host:3128"`. `false` disables it *and* ignores the environment. Unset = use `HTTPS_PROXY`/`ALL_PROXY` if present. A value addressing TeamClaude's own listener is ignored (it would proxy the server through itself). TUI settings screen: **Upstream proxy**. See [Upstream proxy](proxy-modes.md#upstream-proxy) |
 | `noProxy` | Comma-separated hosts that bypass `upstreamProxy` (suffix match, `*` = all). Defaults to `NO_PROXY` from the environment |
 | `mitm.http1Only` | Offer only HTTP/1.1 on the intercepted MITM connection (default `false`). Needed for **Remote Control from the Claude Code Desktop app**: a WebSocket over HTTP/2 requires RFC 8441 extended CONNECT, which is not relayed, so a client negotiating h2 has its handshake dropped with no error — the session syncs one way and messages from the phone are never delivered ([#164](https://github.com/KarpelesLab/teamclaude/issues/164)). Costs client→proxy multiplexing on a loopback hop; upstream is already pooled HTTP/1.1 |
 | `sx.apiKey` | [sx.org](https://sx.org) API key. When set, TeamClaude auto-provisions a residential proxy (egress-IP 429 workaround). Absent/empty = off — see [sx.org proxy mode](proxy-modes.md#sxorg-proxy-mode). New to sx.org? Signing up via <https://sx.org/c/ufVrLW> supports TeamClaude development |
@@ -119,7 +129,13 @@ While the config is being rewritten — by the server rotating a refresh token, 
 | `accounts[].credit.refreshMinutes` | How often the cost report is read with `adminKey`, in minutes (default `15`, at least `1`, at most `1440`). A failing read waits this long doubled per consecutive failure, up to six hours |
 | `accounts[].allowExtraUsage` | Set `true` to let this account keep serving **past its quota on Anthropic's paid "extra usage" (overage) — this spends real money**. Off by default; only a literal `true` opts in, and **Anthropic OAuth accounts only**: on an API key, a third-party backend (`upstream`) or a Codex login the flag is ignored, with one warning when the account is loaded. Rotation is unchanged: the account still rotates away at `switchThreshold` like any other. Only when *no* account can serve under the normal rules does the fallback run, and it spends free quota first: any account between its threshold and 100% serves before an opted-in account is billed. It returns to normal as soon as any account has headroom again. Every hard gate still applies — `disabled`, `maxUsage`, a live 429 hold, an error state, an entitlement cooldown, routes. `maxUsage` above 1.0 (e.g. `1.5`) makes a natural spend limit, and `accounts[].maxSpend` above caps the month's bill in money. Applied live on reload. See [Extra-usage fallback](quota.md#extra-usage-fallback) |
 | `accounts[].preferExtraUsage` | Set `true` alongside `allowExtraUsage: true` to use this subscription's remaining included quota, and then its paid usage credits, before API accounts and backends that still have capacity. Off by default; only a literal `true` opts in, and a `true` that cannot apply (no `allowExtraUsage`, or not an Anthropic OAuth account) is ignored with one warning when the account is loaded. Subscriptions under their threshold are still used first, and an API account with a strictly lower `priority` number still goes first. Applied live on reload. See [Extra-usage preference] for the full order |
-| `accounts[].routing` | The account's own egress proxy: `"socks5h://user:pass@host:1080"`, also `socks5`, `socks4a`, `socks4` and `http`, and a bare `host:port` is `http`. Every connection made for the account goes through it (requests, sign-in, token refresh, profile, usage and quota), and the account then ignores `upstreamProxy` and sx.org. Set it with `teamclaude routing <name> <url>`, `login --routing`, the TUI (**`g`** then **Account proxy**) or by hand; applied live on reload. See [Per-account routing](accounts.md#per-account-routing-routing) |
+| `accounts[].routing` | An account proxy URL (`http`, `socks5h`, `socks5`, `socks4a` or `socks4`). A bare `host:port` means HTTP. An omitted, empty or `null` value selects direct egress in inference-only mode and inherits the fleet route in legacy mode. Applied live. See [Account egress routes](routing.md#account-egress-routes) |
+| `accounts[].externalAccountId` | Stable, unique publication key for a [managed OAuth row](accounts.md#managed-account-rows). The row also has its own stable `id` and an operator-managed display `name` |
+| `accounts[].providerBinding` | The verified provider pair `{ accountUuid, orgUuid }` for a managed account. Stored with the credentials by sign-in, import or refresh |
+| `accounts[].credentialsVersion` | Nonnegative integer revision of the managed binding and credentials. Defaults to zero before the first sign-in and increments on each successful credential commit |
+| `accounts[].identity` | Per-account client identity profile used by inference-only egress. See [Identity profiles](#identity-profiles) |
+| `accounts[].rampIn` | Optional [staged admission](quota.md#staged-admission) for a managed account in inference-only mode. See [Staged admission settings](#staged-admission-settings) |
+| `accounts[].rampInBounds` | Operator-confirmed bounds used by staged admission. See [Staged admission settings](#staged-admission-settings) |
 | `accounts[].autoRedeemReset` | Set `false` to exempt this **Codex or Claude** account from `autoRedeemResets` above: it never spends a reset credit or a banked reset **automatically**, however dry the pool gets. Manual spending with **r** in the local TUI still works. **Negative only** — `true` and an absent key mean the same thing, and neither arms anything on its own; the fleet-wide `autoRedeemResets` is the only switch that does. Ignored for third-party backend accounts. Applied live on reload |
 | `accounts[].disabled` | If `true`, the account is excluded from rotation until re-enabled |
 | `accounts[].cordoned` | If `true`, no new conversation goes to the account, while one already on it stays until it finishes. Written by `teamclaude cordon` and the dashboard's **cordon** button, removed by `uncordon`; applied live on reload. Off by default. See [Cordoning one account](usage.md#cordoning-one-account) |
@@ -131,6 +147,68 @@ While the config is being rewritten — by the server rotating a refresh token, 
 | `accounts[].models` | **Deprecated** — use a [`routes`](routing.md#model-routes) entry with `match` and `accounts` instead. Array of model names this account exclusively handles; kept for backward compatibility with pre-routes configs |
 
 [Extra-usage preference]: quota.md#extra-usage-fallback
+
+## Identity profiles
+
+In inference-only mode, each eligible Anthropic account needs a complete
+`identity` object. Set `cliVersion` to a three-part version and `ua` to
+`claude-cli/<cliVersion> (external, cli)`. Set `anthropicVersion` to
+`2023-06-01`, `xApp` to `cli`, and provide `platform.os`, `platform.arch`
+and an `anthropicBetas` array. Use the supported beta names for the requests
+this instance serves. The profile compiler checks the version, UA and beta
+list. Optional values such as `deviceId`, `clientId`, `installId` and
+the extra platform fields are omitted when absent. Inference admission
+requires a valid profile.
+
+`session.mode` defaults to `omit`. `derived` requires a private `session.secret`
+of at least 32 bytes and derives a session identifier from the account and
+local session context. Set `deviceId` and use derived sessions to build
+profile-based `metadata.user_id` for a bound account.
+
+`identity.policy.headers` maps registered lowercase header names to actions.
+`identity.policy.body` maps registered inference fields and the identity
+fields `metadata`, `metadata.user_id` and `session_id` to actions.
+
+| Action | Effect |
+|---|---|
+| `profile` | Construct an identity field from the account profile and binding when the required values are present |
+| `drop` | Omit the field from the outbound request. `model` and `messages` are required for inference |
+| `keep` | Keep a validated inference field or a supported `accept` value. Client identity fields cannot use this action |
+
+By default, the proxy builds the registered identity headers, keeps the
+endpoint's supported inference fields and omits body identity fields. For
+example, `"policy": { "headers": { "accept": "drop" }, "body": { "metadata": "drop" } }`
+also drops any supported Accept preference. Reload applies a policy edit to
+the next eligible attempt. With legacy egress, the identity profile and
+staged admission are inactive.
+
+## Staged admission settings
+
+Omit `rampIn` for ordinary admission. An empty object enables the defaults
+for a managed account in inference-only mode.
+
+| Key | Default and meaning |
+|---|---|
+| `level` | `0`. Zero-based index into `stages`. The journal tracks the effective level. Changing the configured index selects that level on reload |
+| `stages` | Each stage has `concurrent`, `fiveHour` and `sevenDay`. The defaults are (1, 0.20, 0.15), (2, 0.40, 0.30) and (3, 0.60, 0.50). Concurrency is a whole number and quota fractions are in [0, 1] |
+| `reserve` | Headroom set aside for other work. Defaults to `{ "concurrent": 1, "fiveHour": 0.30, "sevenDay": 0.40 }` |
+| `autoPromote` | Off by default. An object enables promotion with `minHours` (24 by default) and `minSuccesses` (8 by default). Promotion also requires fresh quota and headroom |
+| `cooldownSeconds` | `300`. Wait after demotion for a confirmed account-wide quota rejection |
+| `quotaMaxAgeSeconds` | `120`. Maximum age of a complete quota reading, which is also invalidated by a window reset |
+| `quotaProbeSeconds` | `0`. Optional periodic reads for this scope. Reads needed for admission can still run |
+
+Set `rampInBounds` using confirmed limits for the account and organization.
+`modelWindows` maps each final model, including advisors, to its additional
+window keys (`[]` confirms it needs only the common windows).
+`scopedWeekly` maps those keys to lowercase provider window names.
+`upperBounds` maps each allowed inference path to per-attempt upper costs by
+window. `externalUpper` and `roundingUpper` supply per-window bounds for
+spend outside the proxy and measurement precision. Use `fiveHour` and
+`sevenDay` for the common windows and the configured keys for scoped windows.
+Set `concurrentLimit` for shared concurrency and `accountingLagMs` for the
+maximum time before spend is observable. Optional `remoteLifetimeMs` bounds
+how long a possibly sent attempt can still run remotely. Missing evidence
+closes admission where the proxy needs that bound.
 
 ## Environment variables
 

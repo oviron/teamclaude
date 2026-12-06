@@ -53,7 +53,7 @@ Claude Code's own identity and control-plane calls go out on its own login (see 
 
 An ordinary `login` or `import` of the same account removes the mark, and the account is refreshed again. A long-lived login onto an entry that names an `importFrom` file removes that delegation, since the file would be read over the saved token on every load. On an entry that still names `importFrom`, the mark is ignored: that file is a refreshing login.
 
-A token you already have from `claude setup-token` can be used without this command: add an entry by hand with `"type": "oauth"`, `"longLived": true` and the token as `"accessToken"` (see `config.example.json`). Without an `"expiresAt"` (epoch ms) on the entry, the proxy does not know when the token ends and cannot warn ahead of it.
+A token you already have from `claude setup-token` can be used without this command: add an entry by hand with `"type": "oauth"`, `"longLived": true` and the token as `"accessToken"`. Without an `"expiresAt"` (epoch ms) on the entry, the proxy does not know when the token ends and cannot warn ahead of it.
 
 ## Import from Claude Code
 
@@ -93,6 +93,8 @@ import itself, when the copied access token has already expired, so Claude Code
 may need a new login straight away.
 
 ## Delegating credentials to a file (`importFrom`)
+
+For managed rows, see the [one-time import procedure](#managed-account-rows).
 
 Instead of storing an OAuth account's tokens in `teamclaude.json`, an account entry can name the file to read them from:
 
@@ -157,6 +159,81 @@ A rename keeps quota readings, and an account removed and added back as a new en
 
 `login`, `import`, `enable`, `disable`, `priority`, `rename` and `routing` notify a running server to reload, so credential, priority, enable/disable, name and routing changes are picked up live; the same reload (POST `/teamclaude/reload`, or **R** in the TUI) also applies hand edits to an account's `upstream`/`modelMap`. Account **removals** made on disk (`teamclaude remove` from another shell, or a hand edit) are applied by the same reload: a running account whose entry is gone from the file is dropped from the fleet, and the reload reports how many it added and how many it removed. An account added in the TUI is safe during the moment between its addition and its save — a reload that reads the file first leaves it alone rather than treating the missing row as a removal. Removing one from the TUI or through the [MCP endpoint](usage.md#mcp-endpoint)'s `remove_account` takes effect at once.
 
+## Managed account rows
+
+An external config writer can publish an Anthropic OAuth row with a unique
+`externalAccountId`. The row's `id` stays stable and TeamClaude owns its
+display `name`. On republication, find the row by `externalAccountId`, update
+the published identity and route, and preserve the row ID, display name,
+binding, credentials and operator-selected admission level. A managed row's
+top-level `accountUuid`, if present for compatibility, is a local identifier.
+TeamClaude gets the provider account and organization from `providerBinding`.
+
+A published row awaiting credentials is shown as `pending_login`. A daemon
+can start with only pending rows. They take no inference, quota probes or
+refreshes. Until a row becomes eligible, an empty pool returns 503 locally.
+
+Select the row by its current name for sign-in or import, or select it in
+the TUI or dashboard before opening the sign-in flow.
+
+```bash
+teamclaude login --token --name <name>
+teamclaude import --name <name> --from <credential-file>
+```
+
+TeamClaude snapshots the stable row ID, publication ID, binding, credential
+revision and route before starting. The resulting OAuth credential must prove
+the account and organization through its token response or a profile read.
+Any evidence from both sources must agree. A conflicting pair or a route or
+credential change during sign-in requires a fresh attempt. A rename keeps
+the target ID. A successful sign-in writes the binding, tokens, expiry times
+and next `credentialsVersion` together, then reloads the running daemon.
+
+For a managed row, `importFrom` is an input to an explicit one-time import.
+The import verifies the binding, writes inline credentials and removes
+`importFrom` in the same commit. Later edits to the source file have no
+effect. Let the running proxy own refresh for its managed credentials. Stop
+it before handing refresh ownership to another process.
+
+### Config writes from other tools
+
+All writers use the same lock beside the **canonical** config path, including
+writers that open the config through a symlink.
+
+1. Acquire `<config>.lock` by exclusive creation with mode `0600`. Write
+   `{"pid": <process ID>, "at": <epoch milliseconds>}`. Acquire before reading
+   the config used for the edit.
+2. Wait on a held lock. To break one, first confirm the PID is dead
+   (`kill(pid, 0)` returns `ESRCH`), then exclusively create
+   `<config>.lock.steal` and recheck under that guard before unlinking the
+   lock. Release the guard and retry exclusive acquisition. Age alone is
+   insufficient. Treat unreadable ownership as busy and recover it only
+   after confirming all writers have stopped. Fail the write on timeout
+   (TeamClaude defaults to 2 seconds).
+3. Merge only the fields the writer owns into the freshly read row. Keep the
+   complete binding and credential group together. Write a sibling temporary
+   file with mode `0600`, sync it and atomically rename it over the config.
+4. Release the lock, then request `POST /teamclaude/reload` to apply the
+   saved version.
+
+### Migrating existing rows
+
+Back up the config and state. Build an explicit map from each existing stable
+row ID to its publication ID. Use that map to add `externalAccountId` to the
+intended rows and retain their existing `id` and `name`. A UUID-shaped value
+alone is insufficient evidence of a provider identity. For rows with
+unverified credentials, publish them pending and sign in or explicitly import
+into the selected row to establish `providerBinding`.
+
+Install complete identity profiles and check the intended route for each
+account before switching egress mode. Stop the old process and wait for its
+connections to close, then start with the new setting. Use the same procedure
+when returning to legacy egress.
+
+For staged admission, keep the attempt journal and its initialization marker
+with the state backup. If either is lost or invalid, keep the affected scopes
+blocked until recovery is confirmed. See [Journal recovery](quota.md#journal-recovery).
+
 ## Syncing accounts across machines (callback.net)
 
 A pooled OAuth token lives a few days, and then has to be signed in again — on every machine that holds a copy. Sign each install in to [callback.net](https://www.callback.net/) instead, and they keep each other's tokens:
@@ -194,6 +271,9 @@ While signed in, every **OAuth** account (Claude and Codex) is kept as one row o
 
 ## Per-account routing (`routing`)
 
+See [Account egress routes](routing.md#account-egress-routes) for direct and
+inherited routing and the inference-only behavior.
+
 One account can leave through its own proxy while the rest of the fleet goes direct (or through the fleet [upstream proxy](proxy-modes.md#upstream-proxy)):
 
 ```bash
@@ -224,20 +304,26 @@ Schemes:
 
 Optional `user:pass@` auth works for `http` and `socks5`/`socks5h` (SOCKS4 carries a username only, so a password there is refused with a message). A bare `host:port` is read as `http`. The `h`/`a` forms are usually what you want for a remote exit: the proxy resolves the hostname, so the exit's DNS view matches its geography.
 
-The value is validated when the account is read: a bad URL is reported once and ignored, never fatal, and so is a URL that names this server's own address, which would send the account's requests straight back into the proxy (the CLI, the TUI and the MCP tool refuse to store one). It shows masked in `teamclaude accounts`, `status`, the TUI and the web dashboard, and the reload note above applies to disk edits and `routing` changes alike. The proxy password is masked everywhere it is printed, error messages and the MCP write log included. `teamclaude api --account <name>` sends the account's credential, so it leaves through the account's proxy as well. Changed alongside: `teamclaude api` used to bypass the fleet [upstream proxy](proxy-modes.md#upstream-proxy) too, and now goes through it when one is configured, like every other call TeamClaude makes with an account's credential.
+The route is shown masked in `teamclaude accounts`, status, the TUI and the
+dashboard. See [Account egress routes](routing.md#account-egress-routes) for
+validation and live changes. With legacy unmanaged rows, a bad route on
+disk is reported and ignored. Managed rows and inference-only egress reject
+an invalid route. `teamclaude api --account <name>` uses the selected account's
+credential and route. Inference-only mode limits this command to
+[registered reads](proxy-modes.md#inference-only-egress).
 
 Besides the CLI there are two more places to set it. In the TUI, **`g`** then **Account proxy** picks an account and asks for the URL (`none` clears it). Over the [MCP endpoint](usage.md#mcp-endpoint) the tool is `set_account_routing`.
 
 ### What is not routed
 
-Routing covers what TeamClaude does with the account's own credential. Two kinds of traffic are outside that, and both keep the fleet path:
+In legacy mode, the following traffic uses the fleet path:
 
 - Claude Code's own identity calls (`/api/oauth/*`, `/v1/code/*`, the claude.ai connector list `/v1/mcp_servers`, the privacy consents `/v1/privacy-consents`, the Remote Control bridge's `/v1/environments/*`, `/v1/sessions/*`, `/v2/session_ingress/*` and `/v2/ccr-sessions/*`, and its token refresh), along with its [bootstrap, policy, feature, WebFetch and registry calls](proxy-modes.md#mitm-proxy-mode-default) unless `proxy.controlPlane` is `"pool"`, are relayed with the credential of the Claude Code login, never with a pooled account's, so they belong to no account here. That holds even when the login is the same person as a routed account.
 - A sign-in or import that names no account. Which account it belongs to is only known once the profile has been read, so that lookup cannot use a proxy it has not found yet. Pass `--name` (or `--routing`) and it can.
 
 ### The proxy is tested before anything depends on it
 
-`login --routing`, `import --routing`, `routing <name> <url>` and the TUI row all open a tunnel through the proxy to the account's upstream and finish the TLS handshake before they change anything. No request is sent, so the only credential that leaves the machine is the proxy's own. If the test fails the command stops and nothing is saved:
+In legacy mode, `login --routing`, `import --routing`, `routing <name> <url>` and the TUI row all open a tunnel through the proxy to the account's upstream and finish the TLS handshake before they change anything. No request is sent, so the only credential that leaves the machine is the proxy's own. If the test fails the command stops and nothing is saved:
 
 ```
 $ teamclaude routing waffles@waffle.com socks5h://alice:wrong@proxy.example.com:1080
@@ -245,7 +331,9 @@ Routing proxy check failed: account routing proxy socks5h://alice:***@proxy.exam
 Nothing was changed. Fix the proxy or the URL, or pass --no-check to skip this test.
 ```
 
-For an OAuth login this is what saves the sign-in. The authorisation code works once, so a wrong proxy password found at the token exchange would cost you the whole browser flow. Pass `--no-check` when the proxy is not up yet.
+In inference-only mode, use `routing <name> <url> --check` to test a new route before saving. For a managed login, set the route before starting sign-in.
+
+For a legacy OAuth login this is what saves the sign-in. The authorisation code works once, so a wrong proxy password found at the token exchange would cost you the whole browser flow. Pass `--no-check` when the proxy is not up yet.
 
 `--routing URL` and `--routing=URL` both work. A `--routing` with nothing after it is an error and is never ignored: the account would otherwise be added from this machine's own address, and that is the one outcome the flag exists to prevent.
 

@@ -520,3 +520,51 @@ Set it in the config file (`~/.config/teamclaude.json`):
 `teamclaude run` automatically raises `API_TIMEOUT_MS` on the spawned Claude Code process to `holdSeconds + 60` seconds, so the client-side timeout covers the full hold window. No manual Claude Code configuration is needed.
 
 Useful for overnight or unattended runs: rather than waking up to a stopped task, the session resumes silently once a quota window opens.
+
+## Staged admission
+
+A managed account with `rampIn` enabled under inference-only egress has a
+separate budget for the confirmed account and organization pair. The check
+uses the final model after mapping, any advisor model, and every applicable
+quota window. Each quota ceiling is the lowest of the stage cap, the window
+remaining after the configured reserve, and any applicable `maxUsage` cap.
+Measured use, bounded external use and uncovered attempts all count against
+it. Concurrent requests are limited by both the stage and the confirmed
+shared limit after the concurrency reserve. See
+[Staged admission settings](configuration.md#staged-admission-settings).
+
+A missing, incomplete or stale reading blocks the scope until a complete
+current reading is available. The proxy issues one probe ticket per scope
+at a time and backs off on failure. These reads can run with the fleet
+`quotaProbeSeconds` set to zero. A zero utilization and a window confirmed
+absent are both usable evidence. Missing fields are insufficient. Automatic
+quota reset claims are disabled in inference-only mode. A manual reset
+gates pending strict sends while the claim is in flight. A confirmed or
+uncertain claim invalidates the affected scope’s quota snapshot. Admission
+resumes after a fresh, complete reading, with outstanding reservations
+still accounted for.
+
+The proxy reserves the attempt before its first outbound write and rechecks
+the quota and config versions at the write boundary. A completed response
+releases concurrency. Its quota reservation stays until a complete current
+reading covers the attempt, including the accounting delay and every window
+it used. A read started too early or using an obsolete binding or route cannot
+release that hold. A disconnect can leave the remote outcome unknown and
+keep a slot occupied until terminal evidence or a confirmed lifetime bound
+allows its release. Retries reserve independently.
+
+### Journal recovery
+
+For a new staged deployment, run the proxy once with `server --initialize-ramp-in`.
+Keep the journal (`<state-path>.ramp-in.json`) and its matching
+`.initialized` marker together. The journal tracks effective levels, cooldowns
+and attempt reservations across restarts. A failure before the reservation
+is committed leaves no send grant. A committed reservation whose outcome
+was lost is restored conservatively as possibly sent until accounted for.
+
+If the journal is missing, invalid or changed unexpectedly, staged scopes
+remain blocked. Stop the daemon and restore a matching, verified journal
+and marker with all potentially sent attempts accounted for. A stale
+backup can miss an attempt sent after it was taken. Keep a scope blocked
+until its outstanding quota and remote work can be reconciled or confirmed
+expired. The initialization flag does not repair established state.

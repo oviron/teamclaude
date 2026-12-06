@@ -12,6 +12,7 @@ import { normalizeUsageBucket } from './oauth.js';
 /** @typedef {ReturnType<typeof import('./account-ramp-in.js').createRampIn>} Controller */
 /** @typedef {Record<string, any>} Account */
 
+/** @type {Readonly<Record<string, string>>} */
 const common = { fiveHour: 'unified5h', sevenDay: 'unified7d' };
 const endpoints = ['/v1/messages', '/v1/messages/count_tokens'];
 
@@ -124,7 +125,8 @@ export function rampInQuotaWindows(payload, bounds) {
   if (!payload || typeof payload !== 'object') return {};
   // A malformed list or a malformed entry for a named window cannot certify
   // absence. Common windows also require the provider's explicit null.
-  const limits = Array.isArray(payload.limits) && payload.limits.every(entry =>
+  /** @type {{kind?: string, group?: string, scope?: {model?: {display_name?: string}}, percent?: number, resets_at?: string}[]|null} */
+  const limits = Array.isArray(payload.limits) && payload.limits.every((/** @type {any} */ entry) =>
     entry && typeof entry === 'object' && (typeof entry.kind === 'string' || typeof entry.group === 'string'))
     ? payload.limits : null;
   /** @type {[string, any, boolean][]} */
@@ -143,8 +145,8 @@ export function rampInQuotaWindows(payload, bounds) {
     const legacy = payload[`seven_day_${name}`];
     const entry = entries?.length === 1 ? entries[0] : null;
     sources.push([key, entry ? { utilization: entry.percent, resets_at: entry.resets_at }
-      : entries?.length > 1 ? null : legacy, !!entries && entries.length === 0 && legacy == null &&
-      !limits.some(item => item.group === 'weekly' && item.scope?.model &&
+      : (entries?.length ?? 0) > 1 ? null : legacy, !!entries && entries.length === 0 && legacy == null &&
+      !limits?.some(item => item.group === 'weekly' && item.scope?.model &&
         typeof item.scope.model.display_name !== 'string')]);
   }
   /** @type {Record<string, import('./account-ramp-in.js').WindowReading>} */
@@ -223,7 +225,7 @@ export function connectRampIn({ controller, accounts, onError }) {
   function isCurrent(account, versions) {
     if (reloading || accounts()[account.index] !== account || !usesRampIn(account) || !account.providerBinding) return false;
     const current = rampInVersions(account);
-    return Object.keys(current).every(key => current[key] === versions[key]);
+    return /** @type {(keyof typeof current)[]} */ (Object.keys(current)).every(key => current[key] === versions[key]);
   }
 
   /** @param {Attempt} attempt @param {Account} account @param {AbortSignal} signal */
@@ -237,8 +239,9 @@ export function connectRampIn({ controller, accounts, onError }) {
     const bounds = evidence(account);
     // The transport snapshot names one advisor. Refuse a body naming more,
     // since its additional model windows cannot be represented by Attempt.
+    /** @type {{tools?: {type: string}[]}} */
     const { tools } = JSON.parse(Buffer.from(attempt.bytes).toString('utf8'));
-    if (tools?.filter(tool => tool.type === 'advisor_20260301').length > 1) throw denied('unbounded_attempt');
+    if ((tools?.filter(tool => tool.type === 'advisor_20260301').length ?? 0) > 1) throw denied('unbounded_attempt');
     const windows = [...new Set([...Object.keys(common),
       ...(Object.hasOwn(bounds.modelWindows, attempt.model) ? bounds.modelWindows[attempt.model] : []),
       ...(attempt.advisor !== null && Object.hasOwn(bounds.modelWindows, attempt.advisor) ? bounds.modelWindows[attempt.advisor] : []),

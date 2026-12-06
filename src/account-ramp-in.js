@@ -73,7 +73,7 @@ import { resolveMaxUsage } from './model.js';
  * @typedef {{scope: string, config: RampConfig, level: number, since: number, period: number,
  *   successes: number, cooldownUntil: number, episodes: string[], attempts: Reservation[]}} Budget
  */
-/** @typedef {ScopeConfig & {scope: string, config: RampConfig|null, windows: Record<string, WindowFamily>}} CompiledScope */
+/** @typedef {Omit<ScopeConfig, 'versions'> & {versions: Versions|undefined, scope: string, config: RampConfig|null, windows: Record<string, WindowFamily>}} CompiledScope */
 /** @typedef {{readings: QuotaReadings, complete: boolean}} Snapshot */
 /** @typedef {{id: string, scope: string, versions: Versions}} Probe */
 /** @typedef {{active?: Probe, invalidated?: boolean, nextAt: number, failures: number}} ProbeState */
@@ -391,8 +391,8 @@ function covered(attempt, readings, lag, now) {
     const window = Object.hasOwn(readings.windows, key) && readings.windows[key];
     if (!window) return false;
     if (window.kind === 'absent') return hold.resetAt === null && afterAccounting;
-    return window.watermark > last || afterAccounting ||
-      (hold.resetAt !== null && window.resetAt > hold.resetAt && window.previousEpochsEndAt > last);
+    return (window.watermark !== undefined && window.watermark > last) || afterAccounting ||
+      (hold.resetAt !== null && window.resetAt > hold.resetAt && window.previousEpochsEndAt !== undefined && window.previousEpochsEndAt > last);
   });
 }
 
@@ -412,15 +412,16 @@ function headroom(budget, row, key, window) {
   return ceiling - occupied;
 }
 
-/** @param {Budget} budget @param {Snapshot} snapshot @param {CompiledScope} row @param {number} now */
+/** @param {Budget} budget @param {Snapshot|undefined} snapshot @param {CompiledScope} row @param {number} now */
 function promotionAt(budget, snapshot, row, now) {
   const { autoPromote, stages } = budget.config;
-  if (!autoPromote || budget.level + 1 >= stages.length ||
+  if (!snapshot?.complete || !autoPromote || budget.level + 1 >= stages.length ||
       budget.successes < autoPromote.minSuccesses || now >= snapshotDeadline(snapshot, budget.config) ||
       row.accountingLagMs === undefined || row.concurrentLimit === undefined ||
       row.concurrentLimit <= budget.config.reserve.concurrent) return null;
   for (const key of Object.keys(row.windows)) {
-    if (!(headroom(budget, row, key, snapshot.readings.windows[key]) > 0)) return null;
+    const remaining = headroom(budget, row, key, snapshot.readings.windows[key]);
+    if (remaining === null || !(remaining > 0)) return null;
   }
   return Math.max(budget.cooldownUntil, budget.since + autoPromote.minHours * 3600000);
 }
@@ -659,13 +660,16 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
       }
       const next = globalThis.structuredClone(budgets);
       const budget = next.get(attempt.scope);
+      if (!budget) return /** @type {Denied} */ (decision);
       const promoteAt = promotionAt(budget, snapshot, row, at);
       if (promoteAt !== null && at >= promoteAt) {
         newPeriod(budget, budget.level + 1, at);
         decision = check(attempt, budget, row, snapshot, at);
       }
-      let result = /** @type {Granted|Denied} */ (decision);
+      /** @type {Granted|Denied} */
+      let result;
       if ('windows' in decision) {
+        if (!snapshot?.complete || row.accountingLagMs === undefined) return deny('quota_changed');
         const sendBy = snapshotDeadline(snapshot, budget.config);
         const latestSpendAt = row.remoteLifetimeMs === undefined ? null : sendBy + row.remoteLifetimeMs;
         /** @type {Record<string, Hold>} */
@@ -677,16 +681,16 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
           period: budget.period, state: 'may_have_sent', sendBy, latestSpendAt,
           accountingLagMs: row.accountingLagMs, holds });
         result = { ok: true, attemptId: attempt.id, sendBy };
-      }
+      } else result = decision;
       try {
         if (result.ok || (promoteAt !== null && at >= promoteAt)) await commit(next);
         if (result.ok && (closed || currentTime() >= result.sendBy)) {
           const unsent = globalThis.structuredClone(budgets);
-          unsent.get(attempt.scope).attempts = budget.attempts.filter(entry => entry.id !== attempt.id);
+          unsent.set(attempt.scope, { ...budget, attempts: budget.attempts.filter(entry => entry.id !== attempt.id) });
           await commit(unsent);
           result = deny(closed ? 'journal_unavailable' : 'quota_stale');
         }
-        if (result.ok) leases.set(attempt.id, captured);
+        if (result.ok && captured !== null) leases.set(attempt.id, captured);
       } catch (error) {
         result = deny('journal_write', undefined, error);
       }
@@ -708,7 +712,7 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
     const row = live.get(attempt.scope);
     const budget = budgets.get(attempt.scope);
     const entry = budget?.attempts.find(item => item.id === attempt.id);
-    if (!row?.config || entry?.state !== 'may_have_sent' || !leases.has(attempt.id)) return deny('reservation_unavailable');
+    if (!row?.config || !budget || entry?.state !== 'may_have_sent' || !leases.has(attempt.id)) return deny('reservation_unavailable');
     if (!isDeepStrictEqual(entry.versions, versionsOf(attempt))) return deny('attempt_version');
     if (!attemptWindows(attempt, row) || leases.get(attempt.id) !== fingerprint(attempt)) return deny('attempt_changed');
     const snapshot = snapshots.get(attempt.scope);
@@ -736,7 +740,7 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
       if (!owner) return false;
       const budget = globalThis.structuredClone(owner);
       const entry = budget.attempts.find(entry => entry.id === attemptId);
-      if (entry.state === 'finished' || (entry.state === 'maybe_sent' && terminal.kind !== 'finished')) return false;
+      if (!entry || entry.state === 'finished' || (entry.state === 'maybe_sent' && terminal.kind !== 'finished')) return false;
       const row = live.get(budget.scope);
       const sameVersion = row?.config && isDeepStrictEqual(entry.versions, row.versions);
       const invalidated = sameVersion && invalidatingFailure(terminal.failure);
@@ -768,7 +772,7 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
 
   /** @param {Outcome['failure']} failure */
   function invalidatingFailure(failure) {
-    return ['credentials', 'entitlement', 'route'].includes(failure);
+    return failure === 'credentials' || failure === 'entitlement' || failure === 'route';
   }
 
   /** @param {string} scope */
@@ -793,10 +797,24 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
       const row = live.get(scope);
       if (!row?.config || !isDeepStrictEqual(expected, row.versions)) return false;
       const budget = globalThis.structuredClone(budgets.get(scope));
+      if (!budget) return false;
       newPeriod(budget, budget.level, currentTime(now));
       await commit(new Map(budgets).set(scope, budget));
       invalidateQuota(scope);
       return true;
+    });
+  }
+
+  /**
+   * A manual claim can replace a window before its advertised reset.
+   * Invalidate outstanding reads and send grants while retaining accrued holds.
+   * @param {string} scope
+   */
+  function invalidateAfterReset(scope) {
+    return serial(() => {
+      invalidateQuota(scope);
+      lastComplete.delete(scope);
+      for (const attempt of budgets.get(scope)?.attempts ?? []) leases.delete(attempt.id);
     });
   }
 
@@ -826,26 +844,28 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
         const probe = probes.get(row.scope);
         if (probeId !== undefined && (probe?.active?.id !== probeId || probe.invalidated)) return false;
         const snapshot = normalizeSnapshot(readings, row, at);
-        if (!snapshot || readings.readStartedAt < observationFloor.get(row.scope)) return false;
+        if (!snapshot || readings.readStartedAt < (observationFloor.get(row.scope) ?? -Infinity)) return false;
         const previous = snapshots.get(row.scope)?.readings;
         if (previous && (readings.readStartedAt <= previous.readStartedAt ||
             readings.observedAt < previous.observedAt)) return false;
         const epochs = lastComplete.get(row.scope)?.windows ?? {};
         for (const [key, window] of Object.entries(snapshot.readings.windows)) {
-          const old = Object.hasOwn(epochs, key) && epochs[key];
+          const old = Object.hasOwn(epochs, key) ? epochs[key] : undefined;
           if (old?.kind !== 'measured' || window.kind !== 'measured') continue;
           if (window.resetAt < old.resetAt || (window.resetAt > old.resetAt &&
               readings.observedAt < old.resetAt && window.previousEpochsEndAt === undefined)) return false;
         }
-        const budget = globalThis.structuredClone(budgets.get(row.scope));
+        const previousBudget = budgets.get(row.scope);
+        if (!previousBudget) return false;
+        const budget = globalThis.structuredClone(previousBudget);
         if (snapshot.complete && at < snapshotDeadline(snapshot, row.config)) {
-          if (row.accountingLagMs !== undefined) {
+          const lag = row.accountingLagMs;
+          if (lag !== undefined) {
             budget.attempts = budget.attempts.filter(entry =>
-              !covered(entry, snapshot.readings, row.accountingLagMs, at));
+              !covered(entry, snapshot.readings, lag, at));
           }
           const promoteAt = promotionAt(budget, snapshot, row, at);
           if (promoteAt !== null && at >= promoteAt) newPeriod(budget, budget.level + 1, at);
-          const previousBudget = budgets.get(row.scope);
           if (!isDeepStrictEqual(budget, previousBudget)) {
             await commit(new Map(budgets).set(row.scope, budget));
             for (const entry of previousBudget.attempts) {
@@ -868,14 +888,14 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
   function needProbe(scope, now) {
     const at = currentTime(now);
     const row = live.get(scope);
-    if (!ready || fault || closed || !row?.config) return null;
+    if (!ready || fault || closed || !row?.config || !row.versions) return null;
     const state = probes.get(scope) ?? { failures: 0, nextAt: 0 };
     if (state.active || at < state.nextAt) return null;
     const snapshot = snapshots.get(scope);
     const interval = row.config.quotaProbeSeconds * 1000;
     const due = !snapshot?.complete || at >= snapshotDeadline(snapshot, row.config) ||
       (interval > 0 && at >= snapshot.readings.observedAt + interval) ||
-      budgets.get(scope).attempts.some(entry =>
+      budgets.get(scope)?.attempts.some(entry =>
         entry.latestSpendAt !== null && at > entry.latestSpendAt + entry.accountingLagMs);
     if (!due) return null;
     const ticket = Object.freeze({ id: randomUUID(), scope, versions: Object.freeze({ ...row.versions }) });
@@ -892,7 +912,7 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
     const budget = budgets.get(scope);
     const snapshot = snapshots.get(scope);
     const active = !!row?.config;
-    const fresh = active && at < snapshotDeadline(snapshot, row.config);
+    const fresh = !!row?.config && at < snapshotDeadline(snapshot, row.config);
     const attempts = budget?.attempts ?? [];
     const open = attempts.filter(entry => holdsSlot(entry, at));
     const reasons = [];
@@ -903,7 +923,7 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
     if (active && row.concurrentLimit === undefined) reasons.push('concurrency_unknown');
     if (active && row.accountingLagMs === undefined) reasons.push('accounting_lag_unknown');
     if (budget && at < budget.cooldownUntil) reasons.push('cooldown');
-    if (active && row.concurrentLimit !== undefined && open.length >= Math.min(
+    if (active && budget && row.concurrentLimit !== undefined && open.length >= Math.min(
       budget.config.stages[budget.level].concurrent, row.concurrentLimit - budget.config.reserve.concurrent,
     )) reasons.push('concurrency_limit');
     const refusal = refusals.get(scope);
@@ -915,10 +935,10 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
       quota: { complete: snapshot?.complete ?? false, fresh, observedAt: snapshot?.readings.observedAt ?? null },
       openSlots: open.length, uncertainSlots: open.filter(entry => entry.state === 'maybe_sent').length,
       pendingQuota: attempts.length, cooldownUntil: budget?.cooldownUntil ?? null,
-      promotion: promotion && budget.level + 1 < budget.config.stages.length
+      promotion: budget && promotion && budget.level + 1 < budget.config.stages.length
         ? { earliestAt: Math.max(budget.cooldownUntil, budget.since + promotion.minHours * 3600000),
           successesNeeded: Math.max(0, promotion.minSuccesses - budget.successes),
-          readyAt: active ? promotionAt(budget, snapshot, row, at) : null }
+          readyAt: row?.config ? promotionAt(budget, snapshot, row, at) : null }
         : null,
     };
   }
@@ -929,5 +949,5 @@ export function createRampIn({ journalPath, clock = Date.now, journalIO = fileJo
     return serial(() => { journalOwners.delete(path); });
   }
 
-  return { restore, configure, evaluate, tryReserve, validateSend, finish, invalidate, observe, needProbe, endProbe, status, close };
+  return { restore, configure, evaluate, tryReserve, validateSend, finish, invalidate, invalidateAfterReset, observe, needProbe, endProbe, status, close };
 }

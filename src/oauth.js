@@ -398,6 +398,8 @@ export async function refreshAccessToken(refreshToken, endpoint = DEFAULT_TOKEN_
  * (withFamilyExpiry), and a new Claude sign-in takes it as it is, or assumes
  * one when the response stated none at all (signInRefreshTokenExpiry and
  * statesRefreshTokenExpiry, in exchangeCodeForTokens).
+ * @param {any} data
+ * @param {{previousRefreshToken?: string, now?: number}} [opts]
  */
 export function tokenPairFromResponse(data, { previousRefreshToken = undefined, now = Date.now() } = {}) {
   const accessToken = data?.access_token;
@@ -508,7 +510,7 @@ export async function fetchProfile(accessToken, routing = null) {
     }
     const data = await res.json();
     return normalizeProfile(data);
-  } catch (err) {
+  } catch (/** @type {any} */ err) {
     return { error: err.message || String(err), status: null, ...(err.code === 'TEAMCLAUDE_OAUTH_REDIRECT' && { code: err.code }) };
   }
 }
@@ -795,7 +797,7 @@ export async function fetchUsage(accessToken, routing = null, { fetchImpl = prox
     // must never enter the usage object that flows to saved quota.
     onPayload?.(data);
     return normalizeUsagePayload(data, now);
-  } catch (err) {
+  } catch (/** @type {any} */ err) {
     return { error: err.message || String(err), status: null, ...(checkWrite && { code: err.code }) };
   }
 }
@@ -1019,7 +1021,7 @@ async function exchangeCodeForTokens(code, state, codeVerifier, redirectUri, tok
   // whose response states a lifetime keeps what it states, which is no date
   // when that could not be believed.
   const dated = statesRefreshTokenExpiry(data) ? tokens : signInRefreshTokenExpiry(tokens);
-  return { ...dated, issuedTo: tokenResponseIdentity(data, routing && 'kind' in routing) };
+  return { ...dated, issuedTo: tokenResponseIdentity(data, !!routing && 'kind' in routing) };
 }
 
 /**

@@ -64,7 +64,7 @@ const EXPIRED = 'that sign-in has expired or was replaced; start again';
  *   writes the account to the config; must throw, not exit, when it cannot.
  *   With an `account`, it saves onto that entry only, and throws
  *   WrongAccountError for a sign-in that is another account or organization
- * @param {(account: string, id?: string|null) => Promise<import('./managed-account-config.js').ManagedLoginTarget|null>} [deps.chooseTarget]
+ * @param {((account: string, id?: string|null) => Promise<import('./managed-account-config.js').ManagedLoginTarget|null>)|null} [deps.chooseTarget]
  * @param {() => unknown} deps.reload  brings the saved account into the running fleet
  * @param {number} [deps.timeoutMs]  how long a started sign-in waits for its code
  * @param {() => number} [deps.now]

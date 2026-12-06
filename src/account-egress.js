@@ -54,7 +54,7 @@ export function requireAccountRoute(value, options) {
 export function accountRouteVersion(route, revision = 0) {
   // Include the effective route so older publishers or hand edits cannot reuse
   // a snapshot simply by leaving the revision unchanged.
-  const key = route.kind === 'proxy' ? routingToUrl(route.proxy) : route.kind;
+  const key = route.kind === 'proxy' ? /** @type {string} */ (routingToUrl(route.proxy)) : route.kind;
   return `${revision}:${createHash('sha256').update(key).digest('hex')}`;
 }
 

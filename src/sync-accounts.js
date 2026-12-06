@@ -69,9 +69,9 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
   const matches = (a, b) => isManagedAccount(a) || isManagedAccount(b)
     ? a?.id === b?.id && a?.externalAccountId === b?.externalAccountId
     : sameIdentity(a, b);
-  const imports = diskConfig.accounts.filter(row => row?.type === 'oauth' && row.importFrom && !isManagedAccount(row) &&
+  const imports = diskConfig.accounts.filter((/** @type {Record<string, any>} */ row) => row?.type === 'oauth' && row.importFrom && !isManagedAccount(row) &&
     accountManager.accounts.some(account => matches(account, row)));
-  const importedCredentials = imports.length ? new Map(await Promise.all(imports.map(async row => {
+  const importedCredentials = imports.length ? new Map(await Promise.all(imports.map(async (/** @type {Record<string, any>} */ row) => {
     try {
       return [row, await importCredentials(row.importFrom)];
     } catch (/** @type {any} */ err) {
@@ -394,7 +394,7 @@ export async function syncAccountsFromDisk(diskConfig, memConfig, accountManager
     if (cfgIdx >= 0 && !isManagedAccount(gone)) memConfig.accounts.splice(cfgIdx, 1);
     dropped++;
   }
-  memConfig.accounts = memConfig.accounts.filter(a => !isManagedAccount(a) ||
-    diskConfig.accounts.some(d => matches(a, d)) || pendingAdds.has(a.id));
+  memConfig.accounts = memConfig.accounts.filter((/** @type {Record<string, any>} */ a) => !isManagedAccount(a) ||
+    diskConfig.accounts.some((/** @type {Record<string, any>} */ d) => matches(a, d)) || pendingAdds.has(a.id));
   return { added, removed: dropped };
 }

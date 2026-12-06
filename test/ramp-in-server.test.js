@@ -168,8 +168,10 @@ async function answer(request, status) {
   assert.equal(res.status, status, await res.text());
 }
 
-test('daemon uses final model and advisor, reserves through SSE completion, checks pin and fallback', { timeout: 25_000 }, async t => {
+test('daemon uses final model and advisor, reserves capacity through SSE completion, checks pin and fallback', { timeout: 25_000 }, async t => {
   const f = await fixture(t);
+  f.rampAccount.rampIn = { stages: [{ concurrent: 2, fiveHour: 0.2, sevenDay: 0.15 }] };
+  f.rampAccount.rampInBounds.concurrentLimit = 2;
   f.rampAccount.maxUsage = { unified5h: 0.07, unified7d: 0.07, unified7dOpus: 0.05 };
   const other = f.account('other');
   f.config.accounts.push(other);
@@ -205,6 +207,7 @@ test('daemon uses final model and advisor, reserves through SSE completion, chec
   assert.equal(response.status, 200);
   await f.rampStatus(s => s.openSlots === 1);
   await answer(f.post({ path: endpoint + '/count_tokens' }), 503);
+  assert.equal((await f.rampStatus(s => s.lastRefusal)).lastRefusal.reason, 'concurrency_limit');
   await answer(f.post({ pin: null, tools }), 200);
   assert.equal((await f.nextCall(1)).auth, 'Bearer mock-other');
   first.res.end('data: {"type":"message_stop"}\n\n');
@@ -263,14 +266,18 @@ test('daemon discards local SSE EOF and cancellation as terminal evidence, and p
   await f.rampStatus(s => s.uncertainSlots === 2 && s.pendingQuota === 2);
 });
 
-test('daemon promotes on success, leaves request 429 alone and deduplicates common-window 429 on retry', { timeout: 30_000 }, async t => {
+test('daemon restores a promoted stage after restart and demotes once for a common-window 429 on retry', async t => {
   const f = await fixture(t);
   f.rampAccount.rampIn = { level: 1, autoPromote: { minHours: 0, minSuccesses: 1 }, cooldownSeconds: 0 };
   f.config.accounts.push(f.account('other'));
-  await f.start({ initialize: true });
+  const initial = await f.start({ initialize: true });
   await f.rampStatus(s => s.quota.fresh);
   await answer(f.post(), 200);
   await f.rampStatus(s => s.level === 2 && s.openSlots === 0);
+  await initial.stop();
+  await f.start();
+  const restored = await f.rampStatus(s => s.quota.fresh);
+  assert.equal(restored.level, 2, 'restore uses the journal level rather than the configured starting level');
   f.state.infer = call => call.json(429, { type: 'error' }, { 'x-should-retry': 'false' });
   await answer(f.post(), 429);
   assert.equal((await f.rampStatus(s => s.level === 2 && s.openSlots === 0)).level, 2);

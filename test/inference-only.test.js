@@ -63,15 +63,23 @@ async function listen(t, server) {
 
 async function origin(t, reply) {
   const calls = [];
-  const port = await listen(t, http.createServer(async (req, res) => {
+  const tunnels = [];
+  const server = http.createServer(async (req, res) => {
     const chunks = [];
     for await (const chunk of req) chunks.push(chunk);
     calls.push({ url: req.url, rawHeaders: req.rawHeaders, headers: req.headers, bytes: Buffer.concat(chunks) });
     res.setHeader('content-type', 'application/json');
     if (reply) reply(req, res);
     else res.end('{}');
-  }));
-  return { calls, port, url: `http://127.0.0.1:${port}` };
+  });
+  for (const event of ['connect', 'upgrade']) {
+    server.on(event, (req, socket) => {
+      tunnels.push([event, req.url]);
+      socket.end('HTTP/1.1 403 Forbidden\r\n\r\n');
+    });
+  }
+  const port = await listen(t, server);
+  return { calls, tunnels, port, url: `http://127.0.0.1:${port}` };
 }
 
 function post(port, path = '/v1/messages', body = JSON.stringify(payload), headers = clientHeaders) {
@@ -99,10 +107,10 @@ test('strict daemon closes relays and callback sync, reloads field rules and pre
   });
   await writeFile(join(dir, 'config.callback.json'), JSON.stringify({ access_token: 'store-test', client_id: 'mock' }), { mode: 0o600 });
   strict = await spawnServer({
-    dir, signal: t.signal, env: { TEAMCLAUDE_CALLBACK_API_BASE: relay.url },
+    dir, signal: t.signal, env: { TEAMCLAUDE_CALLBACK_API_BASE: relay.url, SX_API_BASE: relay.url },
     config: port => ({
       proxy: {
-        port, egressPolicy: policy, clientKeys: [
+        port, egressPolicy: policy, controlPlane: 'pool', clientKeys: [
           { name: 'client-a', key: 'client-marker-a', scope: 'inference' },
           { name: 'client-b', key: 'client-marker-b', scope: 'inference' },
         ],
@@ -119,11 +127,17 @@ test('strict daemon closes relays and callback sync, reloads field rules and pre
   assert.match(await requestLine(t, strict.port, `GET ${relay.url}/absolute`, host), /HTTP\/1\.1 400/);
   assert.match(await requestLine(t, strict.port, 'GET /v1/code/bridge', host, 'Upgrade: websocket\r\nConnection: Upgrade\r\n'), /HTTP\/1\.1 403/);
   assert.match(await requestLine(t, strict.port, `CONNECT 127.0.0.1:${relay.port}`, host), /HTTP\/1\.1 403/);
-  for (const path of ['/v1/oauth/token', '/tc-acct/a/v1/oauth/token', '/api/oauth/profile', '/v1/code/bridge',
-    '/api/oauth/files/123', '/backend-api/codex/responses', '/v1/%6dessages', '/v1/messages?origin=client-marker']) {
+  for (const path of ['/v1/oauth/token', '/tc-acct/a/v1/oauth/token', '/v1/oauth/%74oken', '/api/oauth/profile', '/v1/code/bridge',
+    '/api/oauth/files/123', '/v1/mcp_servers', '/api/claude_cli/settings', '/backend-api/codex/responses',
+    '/v1/%6dessages', '/v1/messages?origin=client-marker']) {
     const res = await post(strict.port, path);
     assert.ok(res.status >= 400, path);
     await res.arrayBuffer();
+  }
+  // Neither scope-error branch can reach its client-bearer retry. The GET
+  // that would enter the pool in legacy control-plane mode is refused first.
+  for (const path of ['/v1/privacy-consents/checkup', '/api/claude_cli/settings']) {
+    assert.match(await requestLine(t, strict.port, `GET ${path}`, host, 'Authorization: Bearer client-marker\r\n'), /HTTP\/1\.1 403/);
   }
   assert.match(await requestLine(t, strict.port, 'POST /v1/../v1/messages', host), /HTTP\/1\.1 400/);
   assert.match(await requestLine(t, strict.port, 'GET /backend-api/settings', 'chatgpt.com'), /HTTP\/1\.1 4\d\d/);
@@ -137,6 +151,8 @@ test('strict daemon closes relays and callback sync, reloads field rules and pre
   assert.deepEqual(await telemetry.json(), {});
   assert.equal(up.calls.length, 0);
   assert.equal(relay.calls.length, 0);
+  assert.deepEqual(up.tunnels, []);
+  assert.deepEqual(relay.tunnels, []);
 
   const first = await post(strict.port, '/tc-acct/a/v1/messages?beta=true', JSON.stringify(payload),
     { ...clientHeaders, 'x-api-key': 'client-marker-a' });
@@ -147,6 +163,7 @@ test('strict daemon closes relays and callback sync, reloads field rules and pre
   assert.equal(second.status, 200);
   await second.arrayBuffer();
   assert.equal(up.calls.length, 2);
+  assert.deepEqual(up.calls.map(call => call.url), ['/v1/messages?beta=true', '/v1/messages/count_tokens?beta=true']);
   assert.notEqual(up.calls[0].headers['x-claude-code-session-id'], up.calls[1].headers['x-claude-code-session-id']);
   for (const [i, request] of up.calls.entries()) {
     assert.equal(request.headers.authorization, `Bearer pool-token-${i === 0 ? 'a' : 'b'}`);
@@ -177,33 +194,39 @@ test('strict daemon closes relays and callback sync, reloads field rules and pre
   await writeFile(strict.configPath, JSON.stringify(cfg));
   const env = childEnvWithoutProxy({ TEAMCLAUDE_CONFIG: strict.configPath, TEAMCLAUDE_CALLBACK_API_BASE: relay.url });
   await assert.rejects(run(process.execPath, [cli, 'callback', 'status'], { env }), /disabled by inference-only policy/);
+  await assert.rejects(run(process.execPath, [cli, 'callback', 'logout'], { env }), /disabled by inference-only policy/);
   await assert.rejects(run(process.execPath, [cli, 'api', relay.url, '--account', 'a'], { env }), /Unsupported strict API operation/);
   const scopeDenied = await post(strict.port, '/v1/privacy-consents/checkup');
   assert.equal(scopeDenied.status, 403);
   await scopeDenied.arrayBuffer();
   assert.equal(up.calls.length, 3);
   assert.equal(relay.calls.length, 0);
+  assert.deepEqual(up.tunnels, []);
+  assert.deepEqual(relay.tunnels, []);
 });
 
 test('direct ignores fleet and sx, proxy refusal has no direct fallback, and legacy keeps fleet routing and original identity', async t => {
   const up = await origin(t);
   const proxyCalls = [];
   let accepts = false;
-  const proxy = http.createServer();
-  proxy.on('connect', (req, socket, head) => {
-    proxyCalls.push(req.url);
-    if (!accepts) return socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
-    socket.on('error', () => socket.destroy());
-    const onward = net.connect(up.port, '127.0.0.1');
-    socket.once('close', () => onward.destroy());
-    onward.on('error', () => socket.destroy());
-    onward.once('connect', () => {
-      socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head.length) onward.write(head);
-      socket.pipe(onward).pipe(socket);
+  const connectProxy = async (calls, accept) => {
+    const proxy = http.createServer();
+    proxy.on('connect', (req, socket, head) => {
+      calls.push(req.url);
+      if (!accept()) return socket.end('HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n');
+      socket.on('error', () => socket.destroy());
+      const onward = net.connect(up.port, '127.0.0.1');
+      socket.once('close', () => onward.destroy());
+      onward.on('error', () => socket.destroy());
+      onward.once('connect', () => {
+        socket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (head.length) onward.write(head);
+        socket.pipe(onward).pipe(socket);
+      });
     });
-  });
-  const proxyUrl = `http://127.0.0.1:${await listen(t, proxy)}`;
+    return `http://127.0.0.1:${await listen(t, proxy)}`;
+  };
+  const proxyUrl = await connectProxy(proxyCalls, () => accepts);
   t.after(resetUpstreamProxy);
   const sx = { useByDefault() { assert.fail('strict request consulted sx'); }, isProvisioned() { assert.fail('unexpected sx dial'); } };
   const accounts = [makeAccount('direct'), makeAccount('proxy', { routing: proxyUrl })];
@@ -225,17 +248,30 @@ test('direct ignores fleet and sx, proxy refusal has no direct fallback, and leg
   accepts = true;
   setUpstreamProxy(resolveUpstreamProxy({ upstreamProxy: proxyUrl }, {}));
   let legacySxChecks = 0;
-  const legacy = new AccountManager([makeAccount('old', { identity: { invalid: true }, rampIn: { level: 0 } })]);
+  const accountProxyCalls = [];
+  const accountProxy = await connectProxy(accountProxyCalls, () => true);
+  const legacyFields = { identity: { invalid: true }, rampIn: { level: 0 } };
+  const legacy = new AccountManager([
+    makeAccount('old', { ...legacyFields, routing: null }),
+    makeAccount('pinned-proxy', { ...legacyFields, routing: accountProxy }),
+  ]);
   const legacyPort = await listen(t, createProxyServer(legacy, { upstream: up.url, proxy: {} }, {}, {
     useByDefault() { legacySxChecks++; return false; },
   }));
-  const res = await post(legacyPort);
+  const res = await post(legacyPort, '/tc-acct/old/v1/messages');
   assert.equal(res.status, 200);
   await res.arrayBuffer();
   assert.equal(legacySxChecks, 1);
   assert.equal(proxyCalls.length, 2);
   assert.equal(up.calls.at(-1).headers['user-agent'], 'client-marker');
   assert.equal(JSON.parse(up.calls.at(-1).bytes).session_id, 'client-marker');
+  const pinned = await post(legacyPort, '/tc-acct/pinned-proxy/v1/messages');
+  assert.equal(pinned.status, 200);
+  await pinned.arrayBuffer();
+  assert.equal(proxyCalls.length, 2, 'an explicit legacy account proxy takes precedence over the fleet proxy');
+  assert.deepEqual(accountProxyCalls, [`127.0.0.1:${up.port}`]);
+  assert.equal(up.calls.length, 4);
+  assert.equal(up.calls.at(-1).headers.authorization, 'Bearer pool-token-pinned-proxy');
 });
 
 test('transport refuses stale routes even after the socket is ready', async t => {

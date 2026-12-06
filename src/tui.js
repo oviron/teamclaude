@@ -902,7 +902,7 @@ function resetExpiry(at, now) {
 // ── TUI class ────────────────────────────────────────────────
 
 export class TUI {
-  constructor({ accountManager, config, saveConfig, syncAccounts, saveAccountRouting = null, importManagedAccount = null, onQuit, sx = null, probeQuota = null, resetActions = /** @type {ReturnType<typeof import('./reset-actions.js').createResetActions>|null} */ (null),
+  constructor({ accountManager, config, saveConfig, syncAccounts, saveAccountRouting = /** @type {((id: string, value: string|null) => Promise<void>)|null} */ (null), importManagedAccount = /** @type {((id: string) => Promise<{action: 'updated', name: string}>)|null} */ (null), onQuit, sx = /** @type {import('./sx.js').SxManager|null} */ (null), probeQuota = null, resetActions = /** @type {ReturnType<typeof import('./reset-actions.js').createResetActions>|null} */ (null),
     // Cast so the destructured binding is the callback type, not `null`: index.js passes a function here.
     loginAccount = /** @type {LoginAccount | null} */ (null),
     // The reset panel reads one clock value per frame; tests can fix it.
@@ -1432,11 +1432,11 @@ export class TUI {
     // looking at this screen. The cursor starts on the first account that needs
     // it, so the common case is `l`, Enter.
     else if (k === 'l' && this.loginAccount && this._pendingLoginRows().length > 0) {
-      const options = this._pendingLoginRows().map(a => ({ label: `${a.name} · pending_login`, value: a.id }));
-      options.push(...this.am.accounts.filter(a => a.type === 'oauth').map(a => ({ label: a.name, value: a.id })));
+      const options = this._pendingLoginRows().map((/** @type {Record<string, any>} */ a) => ({ label: `${a.name} · pending_login`, value: a.id }));
+      options.push(...this.am.accounts.filter((/** @type {Record<string, any>} */ a) => a.type === 'oauth').map((/** @type {Record<string, any>} */ a) => ({ label: a.name, value: a.id })));
       this._openPicker({ title: 'Sign in to account', hint: '', multi: false, selected: null, items: options,
-        cb: id => {
-          const index = this.am.accounts.findIndex(a => a.id === id);
+        cb: (/** @type {string} */ id) => {
+          const index = this.am.accounts.findIndex((/** @type {Record<string, any>} */ a) => a.id === id);
           void this._doLogin(index, id);
         },
       });
@@ -1688,7 +1688,7 @@ export class TUI {
           }
           this._openPicker({ title: 'Account proxy', hint: '', multi: false, selected: null,
             items: [...this.am.accounts, ...pending].map(a => ({ label: a.name, value: a.id })),
-            cb: id => this._promptAccountRouting(this.am.accounts.findIndex(a => a.id === id), id),
+            cb: (/** @type {string} */ id) => this._promptAccountRouting(this.am.accounts.findIndex((/** @type {Record<string, any>} */ a) => a.id === id), id),
           });
           this.pickReturn = 'settings';
         },
@@ -1965,8 +1965,8 @@ export class TUI {
       const managed = this.importManagedAccount ? this.config.accounts.filter(isManagedAccount) : [];
       if (managed.length) {
         this._openPicker({ title: 'Import credentials into account', hint: '', multi: false, selected: managed[0].id,
-          items: [...managed.map(a => ({ label: a.name, value: a.id })), { label: 'New account', value: '' }],
-          cb: id => {
+          items: [...managed.map((/** @type {Record<string, any>} */ a) => ({ label: a.name, value: a.id })), { label: 'New account', value: '' }],
+          cb: (/** @type {string} */ id) => {
             if (!id) { void this._doImport(); return; }
             void this.importManagedAccount(id)
               .then(outcome => this._addLog(`Imported account "${safeLine(outcome.name, 64)}"`))
@@ -2080,7 +2080,7 @@ export class TUI {
   // waits on a human for minutes, and the requests and the activity pane go on
   // meanwhile.
   async _doLogin(/** @type {number} */ idx, /** @type {string|null} */ id = null) {
-    const acct = this.am.accounts[idx] ?? (id && this.config?.accounts?.find(a => a.id === id && isPendingLogin(a)));
+    const acct = this.am.accounts[idx] ?? (id && this.config?.accounts?.find((/** @type {Record<string, any>} */ a) => a.id === id && isPendingLogin(a)));
     if (!acct) { this._addLog('That account is no longer listed'); return; }
     if (!this.loginAccount) { this._addLog('Login unavailable'); return; }
     if (acct.type !== 'oauth') { this._addLog(`"${acct.name}" is not an OAuth account — nothing to sign in to`); return; }
@@ -2350,7 +2350,7 @@ export class TUI {
 
   /** @param {number} idx @param {string|null} [id] */
   _promptAccountRouting(idx, id = null) {
-    const acct = this.am.accounts[idx] ?? (id && this._pendingLoginRows().find(a => a.id === id));
+    const acct = this.am.accounts[idx] ?? (id && this._pendingLoginRows().find((/** @type {Record<string, any>} */ a) => a.id === id));
     if (!acct) return;
     // `none`, as the CLI and the MCP tool spell it: _promptInput drops a blank
     // entry, which is the right meaning for blank here too (no change).
@@ -2365,7 +2365,7 @@ export class TUI {
    *  @param {number} idx
    *  @param {string} value @param {string|null} [id] */
   async _doSetAccountRouting(idx, value, id = null) {
-    const acct = (id ? this.am.accounts.find(a => a.id === id) || this._pendingLoginRows().find(a => a.id === id) : this.am.accounts[idx]);
+    const acct = (id ? this.am.accounts.find((/** @type {Record<string, any>} */ a) => a.id === id) || this._pendingLoginRows().find((/** @type {Record<string, any>} */ a) => a.id === id) : this.am.accounts[idx]);
     if (!acct) return;
     let routing = null;
     try {
@@ -2634,12 +2634,12 @@ export class TUI {
       // standing in for a different account+org. Both organizations of one person
       // carry the same email-derived name, and overwriting on that match drops an
       // account here AND rewrites the running one's identity below.
-      if (this.config.accounts.some(a => isManagedAccount(a) &&
+      if (this.config.accounts.some((/** @type {Record<string, any>} */ a) => isManagedAccount(a) &&
           (a.name === entry.name || sameIdentity(decodeManagedAccount(a), entry)))) {
         this._addLog('Import refused: use teamclaude import --name with the managed account');
         return;
       }
-      const idx = findUpsertTarget(this.config.accounts.map(a => isManagedAccount(a) ? null : a), entry);
+      const idx = findUpsertTarget(this.config.accounts.map((/** @type {Record<string, any>} */ a) => isManagedAccount(a) ? null : a), entry);
 
       if (idx >= 0) {
         const prev = this.config.accounts[idx];
@@ -2683,7 +2683,7 @@ export class TUI {
         if (profile?.accountUuid) {
           const orgLbl = a => a.orgName || (a.orgUuid ? a.orgUuid.slice(0, 8) : 'org');
           const collisions = this.config.accounts.filter(
-            a => !isManagedAccount(a) && a.accountUuid === entry.accountUuid && !sameIdentity(a, entry)
+            (/** @type {Record<string, any>} */ a) => !isManagedAccount(a) && a.accountUuid === entry.accountUuid && !sameIdentity(a, entry)
           );
           if (collisions.length > 0) {
             for (const c of collisions) {

@@ -3,6 +3,8 @@
 import { claudeGrantKind } from './claude-resets.js';
 import { weeklyExhausted } from './codex-reset-credits.js';
 import { DEFAULT_PROVIDER, providerOf } from './provider.js';
+import { usesRampIn } from './ramp-in-integration.js';
+import { managedScope } from './managed-account-config.js';
 import { safeLine } from './safe-text.js';
 import { rememberResetReading, resetReading, RESET_CLAIM_TTL_MS, RESET_READ_FLOOR_MS } from './reset-readings.js';
 
@@ -313,6 +315,7 @@ export function createResetActions({ accountManager, claudeRedeemer, codexRedeem
       // a removal (CLI, MCP, a reload) lands, and the claim cannot be undone.
       if (!listed(account)) return decline('account is no longer listed');
       const strict = accountManager.egressPolicy === 'inference-only';
+      const scope = strict && usesRampIn(account) && account.providerBinding ? managedScope(account.providerBinding) : null;
       if (strict) {
         account.inferenceResetPending = true;
         account.inferenceQuotaEpoch = (account.inferenceQuotaEpoch ?? 0) + 1;
@@ -321,7 +324,13 @@ export function createResetActions({ accountManager, claudeRedeemer, codexRedeem
       try {
         result = await redeemer.redeemGrant(account, grantId, { manual: true });
       } finally {
-        if (strict) account.inferenceResetPending = false;
+        try {
+          if (scope && (!result || result.redeemed || result.uncertain)) {
+            await accountManager.rampIn?.controller.invalidateAfterReset(scope);
+          }
+        } finally {
+          if (strict) account.inferenceResetPending = false;
+        }
       }
       const verdict = 'result' in result ? result.result : 'code' in result ? result.code : null;
       return {

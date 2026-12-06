@@ -748,3 +748,26 @@ Placement compares the eligible accounts on these keys, in this order, and the f
 5. **In flight**: the fewest requests in flight.
 6. **Expiry pressure**: the highest, with expiry-pressure routing on.
 7. **Deadline**: the soonest [deadline](#an-account-with-an-end-date), an unknown one first.
+
+## Account egress routes
+
+The transport uses one of three route types. `direct` connects straight to the
+destination and bypasses the fleet proxy, proxy environment variables and
+sx.org. `proxy` uses the account's configured proxy for each inference attempt
+and for account operations such as OAuth exchange, refresh, profile and quota
+reads. `inherit` uses legacy fleet routing, including its proxy and bypass
+settings.
+
+Write a proxy URL in `accounts[].routing` to select `proxy`. Omit the field,
+use `null`, or clear it with `teamclaude routing <name> none` for direct egress
+in inference-only mode or inherited egress in legacy mode. Startup, reload,
+account additions, CLI, TUI, MCP and the account manager's live route setter
+share the route validator. It rejects malformed values and the listener's
+own address. In strict mode a refused proxy connection fails that attempt
+without a direct fallback. A retry through another eligible account uses
+that account's own route.
+
+Reload installs a valid route for new attempts. A queued strict attempt
+rechecks its route before writing, and a request that already sent bytes
+continues on its existing connection. An OAuth sign-in holds its selected
+route snapshot and a conflicting edit prevents its credential commit.

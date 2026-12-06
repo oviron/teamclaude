@@ -18,7 +18,7 @@ export function rampInLine(status) {
     ? [status.lastRefusal.reason, status.lastRefusal.window].filter(Boolean).join(' / ') : null;
   const reasons = [...new Set([...status.reasons, ...(refusal ? [refusal] : [])])].map(reason => safeLine(reason, 80));
   const earliest = status.promotion ? new Date(status.promotion.earliestAt) : null;
-  const next = earliest && Number.isFinite(earliest.getTime())
+  const next = status.promotion && earliest && Number.isFinite(earliest.getTime())
     ? ` · next ≥ ${earliest.toISOString()} (${status.promotion.successesNeeded} successes needed)` : '';
   return `Ramp ${status.level ?? '–'} · quota ${quota} · slots ${status.openSlots} (${status.uncertainSlots} uncertain)` +
     (reasons.length ? ` · ${reasons.join(', ')}` : '') + next;

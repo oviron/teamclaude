@@ -2,6 +2,11 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { ClaudeResetRedeemer, claudeGrantKind, claimClaudeReset, parseResetStatus } from '../src/claude-resets.js';
 import { ResetCreditRedeemer, consumeResetCredit } from '../src/codex-reset-credits.js';
+import { mkdtemp, rm } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { createRampIn } from '../src/account-ramp-in.js';
+import { managedScope } from '../src/managed-account-config.js';
 import { createResetActions } from '../src/reset-actions.js';
 
 // Every network boundary is injected: these POSTs spend real, scarce resets.
@@ -708,4 +713,54 @@ test('manual Codex validation ignores a fresh panel cache when the credit was al
   assert.match((await h.actions.redeem(h.account, 'credit-1')).message, /redeemed/);
   assert.equal(h.calls.details, 2);
   assert.equal(h.calls.consumes.length, 0);
+});
+
+test('a manual reset blocks its staged scope until a fresh complete quota read', async t => {
+  const binding = { accountUuid: 'account-a', orgUuid: 'org-1' };
+  const sibling = { accountUuid: 'account-b', orgUuid: 'org-1' };
+  const scope = managedScope(binding);
+  const versions = { bindingVersion: scope, credentialsVersion: 1, routeVersion: 'direct', policyVersion: 'p1' };
+  const h = harness({ extra: { strictEgress: true, externalAccountId: 'published', rampIn: {}, providerBinding: binding } });
+  h.am.egressPolicy = 'inference-only';
+  const dir = await mkdtemp(join(tmpdir(), 'tc-reset-ramp-'));
+  const controller = createRampIn({ journalPath: join(dir, 'journal'), clock: () => h.clock.at });
+  t.after(async () => { await controller.close(); await rm(dir, { recursive: true, force: true }); });
+  h.am.rampIn = { controller };
+  const row = { versions, binding, rampIn: { quotaProbeSeconds: 1 }, modelWindows: { test: [] },
+    windowFamilies: {}, concurrentLimit: 3, accountingLagMs: 2000 };
+  const otherVersions = { ...versions, bindingVersion: managedScope(sibling) };
+  await controller.restore([row, { ...row, binding: sibling, versions: otherVersions }], { initialize: true });
+
+  const window = resetAt => ({ kind: 'measured', usedUpper: 0, externalUpper: 0, resetAt });
+  const read = (readVersions = versions, resetAt = NOW + 2 * HOUR) => ({
+    ...readVersions, scope: readVersions.bindingVersion, readStartedAt: h.clock.at, observedAt: h.clock.at,
+    windows: { fiveHour: window(NOW + HOUR), sevenDay: window(resetAt) },
+  });
+  const attempt = { ...versions, scope, id: 'one', model: 'test', advisor: null,
+    endpoint: '/v1/messages', url: 'https://example.test/v1/messages', bytes: Buffer.from('{}'),
+    windows: ['fiveHour', 'sevenDay'], upperBounds: { fiveHour: 0.01, sevenDay: 0.01 } };
+  await controller.observe(read());
+  await controller.observe(read(otherVersions));
+  assert.equal((await controller.tryReserve(attempt)).ok, true);
+  assert.equal(controller.validateSend(attempt).ok, true);
+  await controller.finish(attempt.id, { kind: 'finished' });
+
+  h.clock.at += 1100;
+  const oldProbe = controller.needProbe(scope);
+  const oldRead = read();
+  assert.ok(oldProbe);
+  assert.equal((await h.actions.redeem(h.account, 'weekly')).redeemed, true);
+  assert.equal(controller.evaluate(attempt).reason, 'quota_unknown');
+  assert.equal(controller.status(scope).pendingQuota, 1);
+  assert.equal(controller.status(otherVersions.bindingVersion).quota.fresh, true);
+  assert.equal(await controller.observe(oldRead, { probeId: oldProbe.id }), false);
+
+  h.clock.at += 1;
+  const fresh = read(versions, NOW + 3 * HOUR);
+  await controller.observe({ ...fresh, windows: { fiveHour: fresh.windows.fiveHour } });
+  assert.equal(controller.evaluate(attempt).reason, 'quota_incomplete');
+  h.clock.at += 1;
+  assert.equal(await controller.observe(read(versions, NOW + 3 * HOUR)), true);
+  assert.equal(controller.evaluate(attempt).ok, true);
+  assert.equal(controller.status(scope).pendingQuota, 1, 'a new epoch is not proof of accounting coverage');
 });
